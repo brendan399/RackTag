@@ -1,0 +1,6 @@
+{
+  "name": "RackTag",
+  "description": "Mobile-first hardware inventory and QR sticker studio. Snap photos to identify parts, label storage boxes and homelab machines, print QR stickers, and share structured inventory context with Hermes or Radako.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
