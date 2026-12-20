@@ -4,6 +4,7 @@ import {
   Camera,
   Cpu,
   HardDrive,
+  ListPlus,
   MapPin,
   Plus,
   QrCode,
@@ -17,11 +18,17 @@ import { AgentShareView } from './components/AgentShareView';
 import { DetailInspectorModal } from './components/DetailInspectorModal';
 import { HardwareCaptureModal } from './components/HardwareCaptureModal';
 import { LocationModal } from './components/LocationModal';
+import { PrintPortal } from './components/PrintPortal';
+import type { PrintJob } from './components/PrintPortal';
 import { PrintStudioView } from './components/PrintStudioView';
 import { PWAInstallButton } from './components/PWAInstallButton';
+import type { PrintableStickerData } from './components/QRStickerCard';
 import { QRScannerModal } from './components/QRScannerModal';
+import { QuickImportModal } from './components/QuickImportModal';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
+  getNextAssetTag,
+  getNextLocationCode,
   importPortableBackup,
   seedHomelabStarter,
   subscribeInventory,
@@ -34,6 +41,7 @@ import type {
   HardwareCategory,
   HardwareItem,
   HardwareStatus,
+  StickerSize,
   StorageLocation,
 } from './types/inventory';
 import {
@@ -61,10 +69,15 @@ export default function App() {
 
   const [captureModalOpen, setCaptureModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<HardwareItem | null>(null);
+  const [duplicateSource, setDuplicateSource] = useState<HardwareItem | null>(null);
   const [captureDefaultLocId, setCaptureDefaultLocId] = useState<string>('');
 
   const [locationModalOpen, setLocationModalOpen] = useState(false);
   const [editingLocation, setEditingLocation] = useState<StorageLocation | null>(null);
+
+  const [quickImportOpen, setQuickImportOpen] = useState(false);
+  const [printJob, setPrintJob] = useState<PrintJob | null>(null);
+  const [scanNotice, setScanNotice] = useState<string | null>(null);
 
   const [scannerOpen, setScannerOpen] = useState(false);
   const [inspectedItem, setInspectedItem] = useState<HardwareItem | null>(null);
@@ -144,6 +157,8 @@ export default function App() {
           return true;
         }
       }
+      setScanNotice(`No item or location matched QR code "${target.kind}:${target.id}".`);
+      setTimeout(() => setScanNotice(null), 5000);
       return false;
     },
     [items, locations]
@@ -160,15 +175,21 @@ export default function App() {
     }
   }, [pendingDeepScan, dataLoading, items.length, locations.length, resolveScanTarget]);
 
-  const nextAssetTag = useMemo(() => `HW-${String(items.length + 101)}`, [items.length]);
-  const nextBoxCode = useMemo(
-    () => `BOX-${String(locations.filter((l) => l.locationType !== 'machine').length + 1).padStart(2, '0')}`,
-    [locations]
+  const handlePrintStickers = useCallback(
+    (stickers: PrintableStickerData[], size: StickerSize = '2.25x1.25') => {
+      if (stickers.length === 0) return;
+      setPrintJob({ stickers, size, jobId: Date.now() });
+    },
+    []
   );
-  const nextRigCode = useMemo(
-    () => `RIG-${String(locations.filter((l) => l.locationType === 'machine').length + 1).padStart(2, '0')}`,
-    [locations]
-  );
+
+  const handlePrintFinished = useCallback(() => {
+    setPrintJob(null);
+  }, []);
+
+  const nextAssetTag = useMemo(() => getNextAssetTag(items), [items]);
+  const nextBoxCode = useMemo(() => getNextLocationCode(locations, 'box'), [locations]);
+  const nextRigCode = useMemo(() => getNextLocationCode(locations, 'machine'), [locations]);
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -242,12 +263,14 @@ export default function App() {
 
   const openNewCapture = (defaultLocationId = '') => {
     setEditingItem(null);
+    setDuplicateSource(null);
     setCaptureDefaultLocId(defaultLocationId);
     setCaptureModalOpen(true);
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 pb-24 md:pb-12">
+    <>
+      <div id="racktag-app-shell" className="min-h-screen bg-slate-50 text-slate-900 pb-24 md:pb-12">
       {/* Top Bar Contract: 3 zones separated by gap-8 */}
       <header className="no-print sticky top-0 z-30 h-14 md:h-16 bg-white/90 backdrop-blur-md border-b border-slate-200">
         <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
@@ -322,7 +345,15 @@ export default function App() {
             <PWAInstallButton />
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-slate-600">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <button
+              type="button"
+              onClick={() => setQuickImportOpen(true)}
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+            >
+              <ListPlus className="w-3.5 h-3.5 text-blue-600" />
+              Quick Import
+            </button>
             <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer transition-colors whitespace-nowrap">
               <Upload className="w-3.5 h-3.5 text-slate-500" />
               Import JSON
@@ -340,6 +371,12 @@ export default function App() {
         {importNotice && (
           <div className="no-print rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-medium text-blue-800">
             {importNotice}
+          </div>
+        )}
+
+        {scanNotice && (
+          <div className="no-print rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-800">
+            {scanNotice}
           </div>
         )}
 
@@ -629,7 +666,11 @@ export default function App() {
         )}
 
         {activeView === 'print' && (
-          <PrintStudioView items={items} locations={locations} />
+          <PrintStudioView
+            items={items}
+            locations={locations}
+            onPrintStickers={handlePrintStickers}
+          />
         )}
 
         {activeView === 'share' && (
@@ -696,22 +737,28 @@ export default function App() {
       <HardwareCaptureModal
         isOpen={captureModalOpen}
         locations={locations}
+        existingItems={items}
         editingItem={editingItem}
+        duplicateSource={duplicateSource}
         defaultLocationId={captureDefaultLocId}
         nextAssetTag={nextAssetTag}
         onClose={() => {
           setCaptureModalOpen(false);
           setEditingItem(null);
+          setDuplicateSource(null);
         }}
-        onSaved={(savedItem, openSticker) => {
-          setCaptureModalOpen(false);
-          setEditingItem(null);
+        onSaved={(savedItem, openSticker, stayOpen) => {
           void getItemPhoto(savedItem.id).then((url) => {
             if (url) {
               setThumbMap((prev) => ({ ...prev, [savedItem.id]: url }));
             }
           });
-          if (openSticker) {
+          if (!stayOpen) {
+            setCaptureModalOpen(false);
+            setEditingItem(null);
+            setDuplicateSource(null);
+          }
+          if (openSticker && !stayOpen) {
             setInspectedLocation(null);
             setInspectedItem(savedItem);
           }
@@ -721,6 +768,7 @@ export default function App() {
       <LocationModal
         isOpen={locationModalOpen}
         editingLocation={editingLocation}
+        existingLocations={locations}
         nextBoxCode={nextBoxCode}
         nextRigCode={nextRigCode}
         onClose={() => {
@@ -746,6 +794,19 @@ export default function App() {
         }}
       />
 
+      <QuickImportModal
+        isOpen={quickImportOpen}
+        locations={locations}
+        existingItems={items}
+        onClose={() => setQuickImportOpen(false)}
+        onImported={(count) => {
+          setImportNotice(
+            `Imported ${count} hardware item${count === 1 ? '' : 's'} with permanent QR pointers.`
+          );
+          setTimeout(() => setImportNotice(null), 4000);
+        }}
+      />
+
       <DetailInspectorModal
         item={inspectedItem}
         location={inspectedLocation}
@@ -757,7 +818,14 @@ export default function App() {
         }}
         onEditItem={(item) => {
           setInspectedItem(null);
+          setDuplicateSource(null);
           setEditingItem(item);
+          setCaptureModalOpen(true);
+        }}
+        onDuplicateItem={(item) => {
+          setInspectedItem(null);
+          setEditingItem(null);
+          setDuplicateSource(item);
           setCaptureModalOpen(true);
         }}
         onEditLocation={(loc) => {
@@ -777,7 +845,11 @@ export default function App() {
           setInspectedItem(null);
           setInspectedLocation(loc);
         }}
+        onPrintSticker={(sticker) => handlePrintStickers([sticker], '2.25x1.25')}
       />
-    </div>
+      </div>
+
+      <PrintPortal job={printJob} onFinished={handlePrintFinished} />
+    </>
   );
 }

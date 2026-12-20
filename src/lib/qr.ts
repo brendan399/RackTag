@@ -5,8 +5,41 @@ export interface ParsedScanTarget {
   id: string;
 }
 
-export function buildQrDeepLink(kind: 'item' | 'loc', id: string): string {
+const QR_BASE_URL_KEY = 'racktag_qr_base_url_v1';
+
+export function getQrBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return (localStorage.getItem(QR_BASE_URL_KEY) || '').trim().replace(/\/+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function setQrBaseUrl(raw: string): string {
+  const cleaned = raw.trim().replace(/\/+$/, '');
+  if (typeof window === 'undefined') return cleaned;
+  try {
+    if (!cleaned) {
+      localStorage.removeItem(QR_BASE_URL_KEY);
+    } else {
+      localStorage.setItem(QR_BASE_URL_KEY, cleaned);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return cleaned;
+}
+
+export function buildQrDeepLink(kind: 'item' | 'loc', id: string, baseUrlOverride?: string): string {
   const token = `${kind}:${id}`;
+  const customBase = (baseUrlOverride ?? getQrBaseUrl()).trim().replace(/\/+$/, '');
+  if (customBase) {
+    const url = `${customBase}/?scan=${encodeURIComponent(token)}`;
+    if (url.length <= 200) {
+      return url;
+    }
+  }
   if (typeof window !== 'undefined' && window.location.origin) {
     const url = `${window.location.origin}/?scan=${encodeURIComponent(token)}`;
     if (url.length <= 200) {
@@ -14,6 +47,21 @@ export function buildQrDeepLink(kind: 'item' | 'loc', id: string): string {
     }
   }
   return `racktag:${token}`;
+}
+
+export function resolveEffectiveQrPayload(
+  kind: 'item' | 'loc',
+  id: string,
+  storedPayload?: string
+): string {
+  const customBase = getQrBaseUrl();
+  if (customBase) {
+    return buildQrDeepLink(kind, id, customBase);
+  }
+  if (storedPayload && storedPayload.trim()) {
+    return storedPayload;
+  }
+  return buildQrDeepLink(kind, id);
 }
 
 export function parseQrPayload(raw: string): ParsedScanTarget | null {

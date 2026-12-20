@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Camera, ImagePlus, Loader2, Sparkles, X } from 'lucide-react';
 import { compressImageFile, getItemPhoto, saveItemPhoto } from '../lib/photoStore';
-import { createHardwareItem, updateHardwareItem } from '../lib/inventoryService';
+import {
+  createHardwareItem,
+  findDuplicateAssetTag,
+  getNextAssetTag,
+  updateHardwareItem,
+} from '../lib/inventoryService';
+import { DuplicateTagDialog } from './DuplicateTagDialog';
 import type {
   HardwareCategory,
   HardwareItem,
@@ -18,17 +24,21 @@ import {
 interface HardwareCaptureModalProps {
   isOpen: boolean;
   locations: StorageLocation[];
+  existingItems?: HardwareItem[];
   editingItem?: HardwareItem | null;
+  duplicateSource?: HardwareItem | null;
   defaultLocationId?: string;
   nextAssetTag: string;
   onClose: () => void;
-  onSaved: (item: HardwareItem, openSticker: boolean) => void;
+  onSaved: (item: HardwareItem, openSticker: boolean, stayOpen?: boolean) => void;
 }
 
 export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
   isOpen,
   locations,
+  existingItems = [],
   editingItem,
+  duplicateSource,
   defaultLocationId = '',
   nextAssetTag,
   onClose,
@@ -55,11 +65,18 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
   const [locationId, setLocationId] = useState(defaultLocationId);
   const [notes, setNotes] = useState('');
   const [openStickerAfterSave, setOpenStickerAfterSave] = useState(true);
+  const [continuousMode, setContinuousMode] = useState(false);
+  const [continuousCount, setContinuousCount] = useState(0);
+  const [lastSavedNotice, setLastSavedNotice] = useState<string | null>(null);
+  const [duplicateConflict, setDuplicateConflict] = useState<HardwareItem | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setErrorMsg(null);
     setAiMessage(null);
+    setLastSavedNotice(null);
+    setContinuousCount(0);
+    setDuplicateConflict(null);
 
     if (editingItem) {
       setAssetTag(editingItem.assetTag);
@@ -76,7 +93,26 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
       setLocationId(editingItem.locationId);
       setNotes(editingItem.notes);
       setOpenStickerAfterSave(false);
+      setContinuousMode(false);
       void getItemPhoto(editingItem.id).then((url) => setPhotoPreview(url));
+    } else if (duplicateSource) {
+      setAssetTag(nextAssetTag);
+      setName(duplicateSource.name);
+      setCategory(duplicateSource.category);
+      setManufacturer(duplicateSource.manufacturer);
+      setModel(duplicateSource.model);
+      setSerialNumber('');
+      setSpecs(duplicateSource.specs);
+      setPortsText(duplicateSource.ports.join(', '));
+      setTagsText(duplicateSource.tags.join(', '));
+      setStatus(duplicateSource.status);
+      setQuantity(duplicateSource.quantity);
+      setLocationId(duplicateSource.locationId);
+      setNotes(duplicateSource.notes);
+      setPhotoPreview(null);
+      setOpenStickerAfterSave(true);
+      setContinuousMode(false);
+      setAiMessage(`Copied details from ${duplicateSource.assetTag}. Assign a new photo or serial if needed.`);
     } else {
       setAssetTag(nextAssetTag);
       setName('');
@@ -95,7 +131,8 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
       setPhotoPreview(null);
       setOpenStickerAfterSave(true);
     }
-  }, [isOpen, editingItem, defaultLocationId, nextAssetTag, locations]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, editingItem, duplicateSource, defaultLocationId]);
 
   const handlePhotoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -162,13 +199,9 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) {
-      setErrorMsg('Please enter a hardware name.');
-      return;
-    }
+  const liveDuplicate = findDuplicateAssetTag(existingItems, assetTag, editingItem?.id);
 
+  const performSave = async (tagOverride?: string) => {
     setSaving(true);
     setErrorMsg(null);
 
@@ -186,8 +219,9 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
         .filter(Boolean)
         .slice(0, FIELD_LIMITS.tagsMaxItems);
 
+      const finalTag = (tagOverride ?? assetTag.trim()) || nextAssetTag;
       const payload = {
-        assetTag: assetTag.trim() || nextAssetTag,
+        assetTag: finalTag,
         name: name.trim(),
         category,
         manufacturer: manufacturer.trim(),
@@ -218,12 +252,48 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
         await saveItemPhoto(savedItem.id, photoPreview);
       }
 
-      onSaved(savedItem, openStickerAfterSave);
+      if (!editingItem && continuousMode) {
+        onSaved(savedItem, false, true);
+        setAssetTag(getNextAssetTag([...existingItems, savedItem]));
+        setName('');
+        setManufacturer('');
+        setModel('');
+        setSerialNumber('');
+        setSpecs('');
+        setPortsText('');
+        setTagsText('');
+        setNotes('');
+        setQuantity(1);
+        setPhotoPreview(null);
+        setAiMessage(null);
+        setContinuousCount((c) => c + 1);
+        setLastSavedNotice(`Saved ${savedItem.assetTag} (${savedItem.name}). Ready for the next item.`);
+        return;
+      }
+
+      onSaved(savedItem, openStickerAfterSave, false);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to save hardware item.');
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setErrorMsg('Please enter a hardware name.');
+      return;
+    }
+
+    const candidateTag = assetTag.trim() || nextAssetTag;
+    const conflict = findDuplicateAssetTag(existingItems, candidateTag, editingItem?.id);
+    if (conflict) {
+      setDuplicateConflict(conflict);
+      return;
+    }
+
+    await performSave(candidateTag);
   };
 
   if (!isOpen) return null;
@@ -234,10 +304,16 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 shrink-0">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              {editingItem ? `Edit ${editingItem.assetTag}` : 'Snap & Tag Hardware'}
+              {editingItem
+                ? `Edit ${editingItem.assetTag}`
+                : duplicateSource
+                ? `Duplicate ${duplicateSource.assetTag}`
+                : 'Snap & Tag Hardware'}
             </h2>
             <p className="text-xs text-slate-500">
-              Take a photo to auto-identify specs or enter details manually.
+              {continuousMode && continuousCount > 0
+                ? `${continuousCount} item${continuousCount === 1 ? '' : 's'} logged this session · same box selected.`
+                : 'Take a photo to auto-identify specs or enter details manually.'}
             </p>
           </div>
           <button
@@ -322,6 +398,12 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
             </div>
           </div>
 
+          {lastSavedNotice && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-800">
+              {lastSavedNotice}
+            </div>
+          )}
+
           {errorMsg && (
             <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
               {errorMsg}
@@ -356,8 +438,17 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
                 value={assetTag}
                 onChange={(e) => setAssetTag(e.target.value.toUpperCase())}
                 placeholder="HW-104"
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                className={`w-full min-h-[44px] px-3.5 rounded-xl border font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 ${
+                  liveDuplicate
+                    ? 'border-amber-400 bg-amber-50/40 focus:ring-amber-500/20 focus:border-amber-500'
+                    : 'border-slate-200 focus:ring-blue-600/20 focus:border-blue-600'
+                }`}
               />
+              {liveDuplicate && (
+                <p className="mt-1 text-[11px] text-amber-700 leading-snug">
+                  Already used by <span className="font-medium">{liveDuplicate.name}</span>.
+                </p>
+              )}
             </div>
           </div>
 
@@ -535,15 +626,33 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
           </div>
 
           {!editingItem && (
-            <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={openStickerAfterSave}
-                onChange={(e) => setOpenStickerAfterSave(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
-              />
-              Open printable QR sticker right after saving
-            </label>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-6">
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={continuousMode}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setContinuousMode(checked);
+                    if (checked) setOpenStickerAfterSave(false);
+                  }}
+                  className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                />
+                Continuous snap mode (keep adding to same box)
+              </label>
+
+              {!continuousMode && (
+                <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={openStickerAfterSave}
+                    onChange={(e) => setOpenStickerAfterSave(e.target.checked)}
+                    className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                  />
+                  Open QR sticker after saving
+                </label>
+              )}
+            </div>
           )}
 
           <div className="pt-2 flex items-center justify-end gap-2.5 border-t border-slate-100">
@@ -552,7 +661,7 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
               onClick={onClose}
               className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors"
             >
-              Cancel
+              {continuousCount > 0 ? 'Done' : 'Cancel'}
             </button>
             <button
               type="submit"
@@ -560,11 +669,33 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
               className="min-h-[44px] px-5 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-60 transition-colors inline-flex items-center gap-2"
             >
               {saving && <Loader2 className="w-4 h-4 animate-spin" />}
-              {editingItem ? 'Save Changes' : 'Save & Tag Hardware'}
+              {editingItem
+                ? 'Save Changes'
+                : continuousMode
+                ? 'Save & Next Item'
+                : 'Save & Tag Hardware'}
             </button>
           </div>
         </form>
       </div>
+
+      <DuplicateTagDialog
+        isOpen={Boolean(duplicateConflict)}
+        code={assetTag.trim() || nextAssetTag}
+        conflictKind="item"
+        conflictName={duplicateConflict?.name ?? ''}
+        suggestedCode={nextAssetTag}
+        onUseSuggested={() => {
+          setDuplicateConflict(null);
+          setAssetTag(nextAssetTag);
+          void performSave(nextAssetTag);
+        }}
+        onEdit={() => setDuplicateConflict(null)}
+        onSaveAnyway={() => {
+          setDuplicateConflict(null);
+          void performSave(assetTag.trim() || nextAssetTag);
+        }}
+      />
     </div>
   );
 };

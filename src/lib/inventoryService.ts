@@ -192,7 +192,7 @@ export async function updateLocation(id: string, input: LocationInput): Promise<
     position: clampStr(input.position, FIELD_LIMITS.positionMax),
     description: clampStr(input.description, FIELD_LIMITS.locationDescMax),
     specs: clampStr(input.specs, FIELD_LIMITS.locationSpecsMax),
-    qrPayload: buildQrDeepLink('loc', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+    qrPayload: existing?.qrPayload || buildQrDeepLink('loc', id).slice(0, FIELD_LIMITS.qrPayloadMax),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -319,7 +319,7 @@ export async function updateHardwareItem(id: string, input: HardwareInput): Prom
     locationId: clampStr(input.locationId, FIELD_LIMITS.idMax),
     locationLabel: clampStr(input.locationLabel, FIELD_LIMITS.locationLabelMax),
     notes: clampStr(input.notes, FIELD_LIMITS.notesMax),
-    qrPayload: buildQrDeepLink('item', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+    qrPayload: existing?.qrPayload || buildQrDeepLink('item', id).slice(0, FIELD_LIMITS.qrPayloadMax),
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -372,6 +372,129 @@ export async function relocateHardwareItem(
   } catch {
     // Offline fallback preserved
   }
+}
+
+export function normalizeCodeForCompare(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, FIELD_LIMITS.codeMax);
+}
+
+export function getNextAssetTag(items: HardwareItem[]): string {
+  let maxNum = 100;
+  for (const item of items) {
+    const match = item.assetTag.match(/^HW-(\d+)$/i);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) {
+        maxNum = n;
+      }
+    }
+  }
+  return `HW-${maxNum + 1}`;
+}
+
+export function getNextLocationCode(locations: StorageLocation[], locationType: LocationType): string {
+  const prefix = locationType === 'machine' ? 'RIG' : 'BOX';
+  const regex = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+  let maxNum = 0;
+  for (const loc of locations) {
+    const match = loc.code.match(regex);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) {
+        maxNum = n;
+      }
+    }
+  }
+  return `${prefix}-${String(maxNum + 1).padStart(2, '0')}`;
+}
+
+export function findDuplicateAssetTag(
+  items: HardwareItem[],
+  candidateTag: string,
+  excludeId?: string
+): HardwareItem | undefined {
+  const norm = normalizeCodeForCompare(candidateTag);
+  if (!norm) return undefined;
+  return items.find(
+    (item) => item.id !== excludeId && normalizeCodeForCompare(item.assetTag) === norm
+  );
+}
+
+export function findDuplicateLocationCode(
+  locations: StorageLocation[],
+  candidateCode: string,
+  excludeId?: string
+): StorageLocation | undefined {
+  const norm = normalizeCodeForCompare(candidateCode);
+  if (!norm) return undefined;
+  return locations.find(
+    (loc) => loc.id !== excludeId && normalizeCodeForCompare(loc.code) === norm
+  );
+}
+
+export async function bulkCreateHardwareItems(inputs: HardwareInput[]): Promise<HardwareItem[]> {
+  if (inputs.length === 0) return [];
+  const state = readLocalState();
+  const now = new Date().toISOString();
+  const created: HardwareItem[] = [];
+  const runningList = [...state.items];
+
+  for (const input of inputs) {
+    const id = generateDocId('hw');
+    const fallbackTag = getNextAssetTag(runningList);
+    const assetTag = sanitizeCode(input.assetTag || fallbackTag, 'HW');
+    const quantity = Math.min(
+      FIELD_LIMITS.quantityMax,
+      Math.max(FIELD_LIMITS.quantityMin, Math.trunc(Number(input.quantity) || 1))
+    );
+
+    const record: HardwareItem = {
+      id,
+      ownerId: 'local',
+      assetTag,
+      name: clampStr(input.name, FIELD_LIMITS.itemNameMax) || assetTag,
+      category: input.category,
+      manufacturer: clampStr(input.manufacturer, FIELD_LIMITS.manufacturerMax),
+      model: clampStr(input.model, FIELD_LIMITS.modelMax),
+      serialNumber: clampStr(input.serialNumber, FIELD_LIMITS.serialMax),
+      specs: clampStr(input.specs, FIELD_LIMITS.itemSpecsMax),
+      ports: sanitizeStringArray(input.ports, FIELD_LIMITS.portsMaxItems),
+      tags: sanitizeStringArray(input.tags, FIELD_LIMITS.tagsMaxItems),
+      status: input.status,
+      quantity,
+      locationId: clampStr(input.locationId, FIELD_LIMITS.idMax),
+      locationLabel: clampStr(input.locationLabel, FIELD_LIMITS.locationLabelMax),
+      notes: clampStr(input.notes, FIELD_LIMITS.notesMax),
+      qrPayload: buildQrDeepLink('item', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    created.push(record);
+    runningList.unshift(record);
+  }
+
+  writeLocalState(state.locations, runningList);
+
+  try {
+    await fetch('/api/inventory/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        locations: [],
+        hardwareItems: created,
+      }),
+    });
+  } catch {
+    // Offline fallback preserved in localStorage
+  }
+
+  return created;
 }
 
 export async function deleteHardwareItem(id: string): Promise<void> {

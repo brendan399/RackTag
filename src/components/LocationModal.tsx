@@ -1,12 +1,19 @@
 import React, { useEffect, useState } from 'react';
 import { Loader2, X } from 'lucide-react';
-import { createLocation, updateLocation } from '../lib/inventoryService';
+import {
+  createLocation,
+  findDuplicateLocationCode,
+  getNextLocationCode,
+  updateLocation,
+} from '../lib/inventoryService';
 import type { LocationType, StorageLocation } from '../types/inventory';
 import { FIELD_LIMITS, LOCATION_TYPE_LABELS } from '../types/inventory';
+import { DuplicateTagDialog } from './DuplicateTagDialog';
 
 interface LocationModalProps {
   isOpen: boolean;
   editingLocation?: StorageLocation | null;
+  existingLocations?: StorageLocation[];
   nextBoxCode: string;
   nextRigCode: string;
   onClose: () => void;
@@ -16,6 +23,7 @@ interface LocationModalProps {
 export const LocationModal: React.FC<LocationModalProps> = ({
   isOpen,
   editingLocation,
+  existingLocations = [],
   nextBoxCode,
   nextRigCode,
   onClose,
@@ -30,10 +38,12 @@ export const LocationModal: React.FC<LocationModalProps> = ({
   const [description, setDescription] = useState('');
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [duplicateConflict, setDuplicateConflict] = useState<StorageLocation | null>(null);
 
   useEffect(() => {
     if (!isOpen) return;
     setErrorMsg(null);
+    setDuplicateConflict(null);
     if (editingLocation) {
       setLocationType(editingLocation.locationType);
       setCode(editingLocation.code);
@@ -60,18 +70,15 @@ export const LocationModal: React.FC<LocationModalProps> = ({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim()) {
-      setErrorMsg('Please enter a name for this storage box or machine.');
-      return;
-    }
+  const liveDuplicate = findDuplicateLocationCode(existingLocations, code, editingLocation?.id);
+  const suggestedCode = getNextLocationCode(existingLocations, locationType);
 
+  const performSave = async (codeOverride?: string) => {
     setSaving(true);
     setErrorMsg(null);
     try {
       const payload = {
-        code: code.trim() || (locationType === 'machine' ? nextRigCode : nextBoxCode),
+        code: (codeOverride ?? code.trim()) || (locationType === 'machine' ? nextRigCode : nextBoxCode),
         name: name.trim(),
         locationType,
         room: room.trim(),
@@ -92,6 +99,23 @@ export const LocationModal: React.FC<LocationModalProps> = ({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!name.trim()) {
+      setErrorMsg('Please enter a name for this storage box or machine.');
+      return;
+    }
+
+    const candidate = code.trim() || (locationType === 'machine' ? nextRigCode : nextBoxCode);
+    const conflict = findDuplicateLocationCode(existingLocations, candidate, editingLocation?.id);
+    if (conflict) {
+      setDuplicateConflict(conflict);
+      return;
+    }
+
+    await performSave(candidate);
   };
 
   if (!isOpen) return null;
@@ -176,8 +200,17 @@ export const LocationModal: React.FC<LocationModalProps> = ({
                 value={code}
                 onChange={(e) => setCode(e.target.value.toUpperCase())}
                 placeholder="BOX-04"
-                className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
+                className={`w-full min-h-[44px] px-3.5 rounded-xl border font-mono text-sm text-slate-900 focus:outline-none focus:ring-2 ${
+                  liveDuplicate
+                    ? 'border-amber-400 bg-amber-50/40 focus:ring-amber-500/20 focus:border-amber-500'
+                    : 'border-slate-200 focus:ring-blue-600/20 focus:border-blue-600'
+                }`}
               />
+              {liveDuplicate && (
+                <p className="mt-1 text-[11px] text-amber-700 leading-snug">
+                  Already used by <span className="font-medium">{liveDuplicate.name}</span>.
+                </p>
+              )}
             </div>
           </div>
 
@@ -262,6 +295,24 @@ export const LocationModal: React.FC<LocationModalProps> = ({
           </div>
         </form>
       </div>
+
+      <DuplicateTagDialog
+        isOpen={Boolean(duplicateConflict)}
+        code={code.trim() || suggestedCode}
+        conflictKind="location"
+        conflictName={duplicateConflict?.name ?? ''}
+        suggestedCode={suggestedCode}
+        onUseSuggested={() => {
+          setDuplicateConflict(null);
+          setCode(suggestedCode);
+          void performSave(suggestedCode);
+        }}
+        onEdit={() => setDuplicateConflict(null)}
+        onSaveAnyway={() => {
+          setDuplicateConflict(null);
+          void performSave(code.trim() || suggestedCode);
+        }}
+      />
     </div>
   );
 };
