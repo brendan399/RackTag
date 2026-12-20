@@ -3,6 +3,7 @@ import {
   Box,
   Camera,
   Check,
+  Clock,
   Copy,
   Cpu,
   Loader2,
@@ -22,6 +23,7 @@ import {
   updateHardwareItem,
   updateLocation,
 } from '../lib/inventoryService';
+import { CategoryCombobox } from './CategoryCombobox';
 import { DuplicateTagDialog } from './DuplicateTagDialog';
 import type {
   HardwareCategory,
@@ -31,10 +33,10 @@ import type {
   StorageLocation,
 } from '../types/inventory';
 import {
-  CATEGORY_LABELS,
   FIELD_LIMITS,
   LOCATION_TYPE_LABELS,
   STATUS_LABELS,
+  getCategoryLabel,
 } from '../types/inventory';
 import { resolveEffectiveQrPayload } from '../lib/qr';
 import { QRStickerCard } from './QRStickerCard';
@@ -53,6 +55,8 @@ interface DetailInspectorModalProps {
   onSelectItem: (item: HardwareItem) => void;
   onSelectLocation: (loc: StorageLocation) => void;
   onPrintSticker: (sticker: PrintableStickerData) => void;
+  onItemDeleted?: (item: HardwareItem, photoUrl: string | null) => void;
+  onLocationDeleted?: (loc: StorageLocation) => void;
 }
 
 export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
@@ -67,6 +71,8 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
   onSelectItem,
   onSelectLocation,
   onPrintSticker,
+  onItemDeleted,
+  onLocationDeleted,
 }) => {
   const [photoUrl, setPhotoUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -74,6 +80,7 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [itemConflict, setItemConflict] = useState<HardwareItem | null>(null);
   const [locConflict, setLocConflict] = useState<StorageLocation | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
 
   // Direct inline edit state for HardwareItem
   const [assetTag, setAssetTag] = useState('');
@@ -108,6 +115,7 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
     setSavedFlash(false);
     setItemConflict(null);
     setLocConflict(null);
+    setConfirmDelete(false);
     if (!item) {
       setPhotoUrl(null);
       return;
@@ -136,6 +144,7 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
     setSavedFlash(false);
     setItemConflict(null);
     setLocConflict(null);
+    setConfirmDelete(false);
     if (!location) return;
     setLocType(location.locationType);
     setLocCode(location.code);
@@ -229,10 +238,18 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
     };
 
     const handleDelete = async () => {
+      if (!confirmDelete) {
+        setConfirmDelete(true);
+        setTimeout(() => setConfirmDelete(false), 4000);
+        return;
+      }
       setBusy(true);
       try {
+        const snapshot = { ...item };
+        const savedPhoto = photoUrl;
         await deleteHardwareItem(item.id);
         await deleteItemPhoto(item.id);
+        onItemDeleted?.(snapshot, savedPhoto);
         onClose();
       } finally {
         setBusy(false);
@@ -250,7 +267,7 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
               <div className="flex items-center gap-2 text-xs text-slate-500">
                 <span className="font-mono font-semibold text-slate-800">{assetTag || item.assetTag}</span>
                 <span aria-hidden="true">·</span>
-                <span>{CATEGORY_LABELS[category]}</span>
+                <span>{getCategoryLabel(category)}</span>
                 <span aria-hidden="true">·</span>
                 <span>{STATUS_LABELS[status]}</span>
               </div>
@@ -298,7 +315,7 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
                 <QRStickerCard
                   code={assetTag.trim() || item.assetTag}
                   title={itemName.trim() || item.name}
-                  subtitle={[manufacturer, model].filter(Boolean).join(' ') || CATEGORY_LABELS[category]}
+                  subtitle={[manufacturer, model].filter(Boolean).join(' ') || getCategoryLabel(category)}
                   metaLine={assignedLocation ? `${assignedLocation.code} · ${assignedLocation.room || assignedLocation.name}` : 'Unassigned'}
                   qrPayload={resolveEffectiveQrPayload('item', item.id, item.qrPayload)}
                   kindLabel="Hardware Asset"
@@ -327,6 +344,12 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
                 )}
               </div>
             </div>
+
+            {item.isUnclaimed && (
+              <div className="no-print rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800">
+                <span className="font-semibold">Blank sticker ready to claim:</span> Replace the placeholder name below, pick a box/machine, and save to assign it permanently.
+              </div>
+            )}
 
             {errorMsg && (
               <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
@@ -378,17 +401,13 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
                   <label className="block text-xs font-medium text-slate-700 mb-1">
                     Category
                   </label>
-                  <select
+                  <CategoryCombobox
                     value={category}
-                    onChange={(e) => setCategory(e.target.value as HardwareCategory)}
-                    className="w-full min-h-[42px] px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900"
-                  >
-                    {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
-                      <option key={k} value={k}>
-                        {label}
-                      </option>
-                    ))}
-                  </select>
+                    existingItems={allItems}
+                    compact
+                    onChange={(nextCat) => setCategory(nextCat)}
+                    placeholder="Type or pick…"
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -541,6 +560,24 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
                   className="w-full p-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
                 />
               </div>
+              {Array.isArray(item.history) && item.history.length > 0 && (
+                <div className="pt-3 border-t border-slate-100 space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700">
+                    <Clock className="w-3.5 h-3.5 text-slate-400" />
+                    Move &amp; Activity History
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 divide-y divide-slate-200/70 max-h-40 overflow-y-auto">
+                    {item.history.map((ev, idx) => (
+                      <div key={`${ev.timestamp}-${idx}`} className="px-3 py-2 flex items-start justify-between gap-3 text-xs">
+                        <span className="text-slate-800">{ev.summary}</span>
+                        <span className="font-mono text-[10px] text-slate-500 whitespace-nowrap shrink-0 tabular-nums">
+                          {new Date(ev.timestamp).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
@@ -549,10 +586,14 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
               type="button"
               disabled={busy}
               onClick={() => void handleDelete()}
-              className="inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-xl text-xs font-medium text-red-600 hover:bg-red-50 transition-colors"
+              className={`inline-flex items-center gap-1.5 min-h-[44px] px-3 rounded-xl text-xs font-medium transition-colors ${
+                confirmDelete
+                  ? 'bg-red-600 text-white hover:bg-red-700'
+                  : 'text-red-600 hover:bg-red-50'
+              }`}
             >
               <Trash2 className="w-4 h-4" />
-              Delete
+              {confirmDelete ? 'Confirm Delete?' : 'Delete'}
             </button>
             <div className="flex items-center gap-2">
               <button
@@ -658,9 +699,16 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
   };
 
   const handleDeleteLocation = async () => {
+    if (!confirmDelete) {
+      setConfirmDelete(true);
+      setTimeout(() => setConfirmDelete(false), 4000);
+      return;
+    }
     setBusy(true);
     try {
+      const snapshot = { ...location };
       await deleteLocation(location.id);
+      onLocationDeleted?.(snapshot);
       onClose();
     } finally {
       setBusy(false);
@@ -763,6 +811,12 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
               </div>
             </div>
           </div>
+
+          {location.isUnclaimed && (
+            <div className="no-print rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-800">
+              <span className="font-semibold">Blank box sticker ready to claim:</span> Give this box or node a name, room, and shelf position below, then save.
+            </div>
+          )}
 
           {errorMsg && (
             <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700">
@@ -877,7 +931,7 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
                       <div className="text-xs text-slate-500 flex items-center gap-1.5">
                         <span className="font-mono font-medium text-slate-700">{hw.assetTag}</span>
                         <span aria-hidden="true">·</span>
-                        <span>{CATEGORY_LABELS[hw.category]}</span>
+                        <span>{getCategoryLabel(hw.category)}</span>
                         <span aria-hidden="true">·</span>
                         <span className="tabular-nums">Qty {hw.quantity}</span>
                       </div>
@@ -896,10 +950,14 @@ export const DetailInspectorModal: React.FC<DetailInspectorModalProps> = ({
             type="button"
             disabled={busy}
             onClick={() => void handleDeleteLocation()}
-            className="inline-flex items-center gap-1.5 min-h-[44px] px-3.5 rounded-xl text-xs font-medium text-red-600 hover:bg-red-50 transition-colors"
+            className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 rounded-xl text-xs font-medium transition-colors ${
+              confirmDelete
+                ? 'bg-red-600 text-white hover:bg-red-700'
+                : 'text-red-600 hover:bg-red-50'
+            }`}
           >
             <Trash2 className="w-4 h-4" />
-            Delete Location
+            {confirmDelete ? 'Confirm Delete?' : 'Delete Location'}
           </button>
           <button
             type="submit"

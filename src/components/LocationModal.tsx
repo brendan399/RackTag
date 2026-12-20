@@ -16,6 +16,9 @@ interface LocationModalProps {
   existingLocations?: StorageLocation[];
   nextBoxCode: string;
   nextRigCode: string;
+  boxCodePrefix?: string;
+  rigCodePrefix?: string;
+  warnDuplicateTags?: boolean;
   onClose: () => void;
   onSaved: (loc: StorageLocation) => void;
 }
@@ -26,6 +29,9 @@ export const LocationModal: React.FC<LocationModalProps> = ({
   existingLocations = [],
   nextBoxCode,
   nextRigCode,
+  boxCodePrefix = 'BOX',
+  rigCodePrefix = 'RIG',
+  warnDuplicateTags = true,
   onClose,
   onSaved,
 }) => {
@@ -70,8 +76,14 @@ export const LocationModal: React.FC<LocationModalProps> = ({
     }
   };
 
-  const liveDuplicate = findDuplicateLocationCode(existingLocations, code, editingLocation?.id);
-  const suggestedCode = getNextLocationCode(existingLocations, locationType);
+  const liveDuplicate = warnDuplicateTags
+    ? findDuplicateLocationCode(existingLocations, code, editingLocation?.id)
+    : undefined;
+  const suggestedCode = getNextLocationCode(
+    existingLocations,
+    locationType,
+    locationType === 'machine' ? rigCodePrefix : boxCodePrefix
+  );
 
   const performSave = async (codeOverride?: string) => {
     setSaving(true);
@@ -109,10 +121,12 @@ export const LocationModal: React.FC<LocationModalProps> = ({
     }
 
     const candidate = code.trim() || (locationType === 'machine' ? nextRigCode : nextBoxCode);
-    const conflict = findDuplicateLocationCode(existingLocations, candidate, editingLocation?.id);
-    if (conflict) {
-      setDuplicateConflict(conflict);
-      return;
+    if (warnDuplicateTags) {
+      const conflict = findDuplicateLocationCode(existingLocations, candidate, editingLocation?.id);
+      if (conflict) {
+        setDuplicateConflict(conflict);
+        return;
+      }
     }
 
     await performSave(candidate);

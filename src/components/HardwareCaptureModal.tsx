@@ -7,8 +7,10 @@ import {
   getNextAssetTag,
   updateHardwareItem,
 } from '../lib/inventoryService';
+import { CategoryCombobox } from './CategoryCombobox';
 import { DuplicateTagDialog } from './DuplicateTagDialog';
 import type {
+  AiProviderType,
   HardwareCategory,
   HardwareItem,
   HardwareStatus,
@@ -16,9 +18,10 @@ import type {
   StorageLocation,
 } from '../types/inventory';
 import {
-  CATEGORY_LABELS,
   FIELD_LIMITS,
   STATUS_LABELS,
+  getCategoryLabel,
+  guessCategoryFromText,
 } from '../types/inventory';
 
 interface HardwareCaptureModalProps {
@@ -29,6 +32,13 @@ interface HardwareCaptureModalProps {
   duplicateSource?: HardwareItem | null;
   defaultLocationId?: string;
   nextAssetTag: string;
+  aiProvider?: AiProviderType;
+  autoIdentifyPhotos?: boolean;
+  photoMaxDimension?: 1024 | 1600 | 2048;
+  assetTagPrefix?: string;
+  warnDuplicateTags?: boolean;
+  defaultOpenStickerAfterSave?: boolean;
+  defaultContinuousSnap?: boolean;
   onClose: () => void;
   onSaved: (item: HardwareItem, openSticker: boolean, stayOpen?: boolean) => void;
 }
@@ -41,6 +51,13 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
   duplicateSource,
   defaultLocationId = '',
   nextAssetTag,
+  aiProvider = 'gemini',
+  autoIdentifyPhotos = true,
+  photoMaxDimension = 1024,
+  assetTagPrefix = 'HW',
+  warnDuplicateTags = true,
+  defaultOpenStickerAfterSave = true,
+  defaultContinuousSnap = false,
   onClose,
   onSaved,
 }) => {
@@ -54,6 +71,8 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
   const [assetTag, setAssetTag] = useState(nextAssetTag);
   const [name, setName] = useState('');
   const [category, setCategory] = useState<HardwareCategory>('component');
+  const [categoryTouched, setCategoryTouched] = useState(false);
+  const [categoryAutoHint, setCategoryAutoHint] = useState<string | null>(null);
   const [manufacturer, setManufacturer] = useState('');
   const [model, setModel] = useState('');
   const [serialNumber, setSerialNumber] = useState('');
@@ -77,11 +96,13 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
     setLastSavedNotice(null);
     setContinuousCount(0);
     setDuplicateConflict(null);
+    setCategoryAutoHint(null);
 
     if (editingItem) {
       setAssetTag(editingItem.assetTag);
       setName(editingItem.name);
       setCategory(editingItem.category);
+      setCategoryTouched(true);
       setManufacturer(editingItem.manufacturer);
       setModel(editingItem.model);
       setSerialNumber(editingItem.serialNumber);
@@ -99,6 +120,7 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
       setAssetTag(nextAssetTag);
       setName(duplicateSource.name);
       setCategory(duplicateSource.category);
+      setCategoryTouched(true);
       setManufacturer(duplicateSource.manufacturer);
       setModel(duplicateSource.model);
       setSerialNumber('');
@@ -117,6 +139,7 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
       setAssetTag(nextAssetTag);
       setName('');
       setCategory('component');
+      setCategoryTouched(false);
       setManufacturer('');
       setModel('');
       setSerialNumber('');
@@ -129,7 +152,8 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
       setLocationId(defaultLocationId);
       setNotes('');
       setPhotoPreview(null);
-      setOpenStickerAfterSave(true);
+      setOpenStickerAfterSave(defaultContinuousSnap ? false : defaultOpenStickerAfterSave);
+      setContinuousMode(defaultContinuousSnap);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, editingItem, duplicateSource, defaultLocationId]);
@@ -139,10 +163,16 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
     if (!file) return;
     setErrorMsg(null);
     try {
-      const { dataUrl, mimeType } = await compressImageFile(file, 1024, 0.84);
+      const { dataUrl, mimeType } = await compressImageFile(file, photoMaxDimension, 0.84);
       setPhotoPreview(dataUrl);
       setPhotoMime(mimeType);
-      await runVisionIdentify(dataUrl, mimeType);
+      if (aiProvider === 'off') {
+        setAiMessage('Photo saved locally. AI recognition is disabled in Settings.');
+      } else if (!autoIdentifyPhotos) {
+        setAiMessage('Photo ready. Tap "Identify with AI" to auto-fill specs or enter details manually.');
+      } else {
+        await runVisionIdentify(dataUrl, mimeType);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to process photo.');
     }
@@ -169,8 +199,10 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
 
       const r = data.result;
       setName(r.name || '');
-      if (r.category && r.category in CATEGORY_LABELS) {
+      if (r.category) {
         setCategory(r.category);
+        setCategoryTouched(true);
+        setCategoryAutoHint(null);
       }
       setManufacturer(r.manufacturer || '');
       setModel(r.model || '');
@@ -193,13 +225,17 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
     if (loc) {
       if (loc.locationType === 'machine') {
         setStatus('installed');
-      } else if (status === 'installed') {
+      } else if (loc.locationType === 'desk') {
+        setStatus('loose');
+      } else if (status === 'installed' || status === 'loose') {
         setStatus('stored');
       }
     }
   };
 
-  const liveDuplicate = findDuplicateAssetTag(existingItems, assetTag, editingItem?.id);
+  const liveDuplicate = warnDuplicateTags
+    ? findDuplicateAssetTag(existingItems, assetTag, editingItem?.id)
+    : undefined;
 
   const performSave = async (tagOverride?: string) => {
     setSaving(true);
@@ -254,8 +290,11 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
 
       if (!editingItem && continuousMode) {
         onSaved(savedItem, false, true);
-        setAssetTag(getNextAssetTag([...existingItems, savedItem]));
+        setAssetTag(getNextAssetTag([...existingItems, savedItem], assetTagPrefix));
         setName('');
+        setCategory('component');
+        setCategoryTouched(false);
+        setCategoryAutoHint(null);
         setManufacturer('');
         setModel('');
         setSerialNumber('');
@@ -287,10 +326,12 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
     }
 
     const candidateTag = assetTag.trim() || nextAssetTag;
-    const conflict = findDuplicateAssetTag(existingItems, candidateTag, editingItem?.id);
-    if (conflict) {
-      setDuplicateConflict(conflict);
-      return;
+    if (warnDuplicateTags) {
+      const conflict = findDuplicateAssetTag(existingItems, candidateTag, editingItem?.id);
+      if (conflict) {
+        setDuplicateConflict(conflict);
+        return;
+      }
     }
 
     await performSave(candidateTag);
@@ -368,7 +409,7 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
                       className="hidden"
                     />
                   </label>
-                  {photoPreview && (
+                  {photoPreview && aiProvider !== 'off' && (
                     <button
                       type="button"
                       disabled={identifying}
@@ -380,7 +421,7 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
                       ) : (
                         <Sparkles className="w-4 h-4" />
                       )}
-                      {identifying ? 'Identifying...' : 'Re-Identify'}
+                      {identifying ? 'Identifying...' : autoIdentifyPhotos ? 'Re-Identify' : 'Identify with AI'}
                     </button>
                   )}
                 </div>
@@ -421,7 +462,20 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
                 required
                 maxLength={FIELD_LIMITS.itemNameMax}
                 value={name}
-                onChange={(e) => setName(e.target.value)}
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  setName(nextName);
+                  if (!editingItem && !categoryTouched) {
+                    const guessed = guessCategoryFromText(nextName);
+                    if (guessed) {
+                      setCategory(guessed);
+                      setCategoryAutoHint(getCategoryLabel(guessed));
+                    } else if (!nextName.trim()) {
+                      setCategory('component');
+                      setCategoryAutoHint(null);
+                    }
+                  }
+                }}
                 placeholder="e.g. NVIDIA RTX 3060 12GB"
                 className="w-full min-h-[44px] px-3.5 rounded-xl border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
               />
@@ -457,17 +511,21 @@ export const HardwareCaptureModal: React.FC<HardwareCaptureModalProps> = ({
               <label className="block text-xs font-medium text-slate-700 mb-1">
                 Category
               </label>
-              <select
+              <CategoryCombobox
                 value={category}
-                onChange={(e) => setCategory(e.target.value as HardwareCategory)}
-                className="w-full min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20 focus:border-blue-600"
-              >
-                {Object.entries(CATEGORY_LABELS).map(([val, label]) => (
-                  <option key={val} value={val}>
-                    {label}
-                  </option>
-                ))}
-              </select>
+                existingItems={existingItems}
+                onChange={(nextCat) => {
+                  setCategory(nextCat);
+                  setCategoryTouched(true);
+                  setCategoryAutoHint(null);
+                }}
+                placeholder="Type or pick…"
+              />
+              {categoryAutoHint && (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Auto-matched from name
+                </p>
+              )}
             </div>
 
             <div>

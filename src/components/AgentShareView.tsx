@@ -10,11 +10,13 @@ import {
 } from 'lucide-react';
 import { buildAgentContext } from '../lib/agentExport';
 import type { AgentTarget } from '../lib/agentExport';
-import type { HardwareItem, StorageLocation } from '../types/inventory';
+import type { AiProviderType, HardwareItem, StorageLocation } from '../types/inventory';
 
 interface AgentShareViewProps {
   items: HardwareItem[];
   locations: StorageLocation[];
+  aiProvider?: AiProviderType;
+  onOpenSettings?: () => void;
 }
 
 const PRESET_PROMPTS = [
@@ -23,7 +25,12 @@ const PRESET_PROMPTS = [
   'Audit my spare cables, SBCs, and storage boxes for a low-power quorum / monitoring node.',
 ];
 
-export const AgentShareView: React.FC<AgentShareViewProps> = ({ items, locations }) => {
+export const AgentShareView: React.FC<AgentShareViewProps> = ({
+  items,
+  locations,
+  aiProvider = 'gemini',
+  onOpenSettings,
+}) => {
   const [target, setTarget] = useState<AgentTarget>('hermes');
   const [includeInstalled, setIncludeInstalled] = useState(true);
   const [includeStored, setIncludeStored] = useState(true);
@@ -288,7 +295,7 @@ export const AgentShareView: React.FC<AgentShareViewProps> = ({ items, locations
 
         <button
           type="button"
-          disabled={advising || (items.length === 0 && locations.length === 0)}
+          disabled={advising || aiProvider === 'off' || (items.length === 0 && locations.length === 0)}
           onClick={() => void handleAskAdvisor()}
           className="w-full inline-flex items-center justify-center gap-2 min-h-[44px] px-4 rounded-xl bg-blue-600 text-white text-sm font-medium hover:bg-blue-700 disabled:opacity-50 transition-colors"
         >
@@ -299,6 +306,21 @@ export const AgentShareView: React.FC<AgentShareViewProps> = ({ items, locations
           )}
           {advising ? 'Analyzing Your Hardware...' : 'Generate Build Suggestions'}
         </button>
+
+        {aiProvider === 'off' && (
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600 flex items-center justify-between gap-2">
+            <span>AI advisor is turned off. Hermes &amp; Radako exports still work offline.</span>
+            {onOpenSettings && (
+              <button
+                type="button"
+                onClick={onOpenSettings}
+                className="font-semibold text-blue-600 hover:underline whitespace-nowrap"
+              >
+                Settings
+              </button>
+            )}
+          </div>
+        )}
 
         {adviceError && (
           <div className="rounded-xl border border-red-200 bg-red-50 p-3.5 text-xs text-red-700">

@@ -13,7 +13,12 @@ import type {
   HardwareStatus,
   StorageLocation,
 } from '../types/inventory';
-import { CATEGORY_LABELS, STATUS_LABELS } from '../types/inventory';
+import {
+  CATEGORY_LABELS,
+  STATUS_LABELS,
+  getCategoryLabel,
+  guessCategoryFromText,
+} from '../types/inventory';
 
 interface QuickImportModalProps {
   isOpen: boolean;
@@ -26,18 +31,7 @@ interface QuickImportModalProps {
 type ImportMode = 'paste' | 'csv';
 
 function guessCategory(text: string): HardwareCategory {
-  const s = text.toLowerCase();
-  if (/\b(rtx|gtx|radeon|rx\s?\d|arc\s?a\d|quadro|tesla|gpu|graphics)\b/.test(s)) return 'gpu';
-  if (/\b(ddr\d|ram|dimm|sodimm|memory|ecc)\b/.test(s)) return 'ram';
-  if (/\b(nvme|ssd|hdd|sas|sata|tb|ironwolf|exos|wd\s?red|980\s?pro|990\s?pro)\b/.test(s)) return 'storage';
-  if (/\b(ryzen|intel\s?i\d|xeon|epyc|core\s?i\d|cpu|processor)\b/.test(s)) return 'cpu';
-  if (/\b(motherboard|mobo|z\d{3}|b\d{3}|x\d{3}|atx|itx)\b/.test(s)) return 'motherboard';
-  if (/\b(nic|10gbe|2\.5g|sfp\+?|x520|x540|connectx|mellanox|switch|router|dac|fiber|transceiver)\b/.test(s)) return 'network';
-  if (/\b(raspberry|rpi|pi\s?[345]|esp32|arduino|orange\s?pi|odroid|sbc)\b/.test(s)) return 'sbc';
-  if (/\b(psu|power\s?supply|seasonic|corsair\s?rm|watt|\d{3,4}w)\b/.test(s)) return 'psu';
-  if (/\b(hba|lsi|sff-|cable|adapter|riser|pcie\s?to|splitter)\b/.test(s)) return 'cable';
-  if (/\b(server|nas|unraid|proxmox|node|nuc|optiplex|thinkcentre)\b/.test(s)) return 'machine';
-  return 'component';
+  return guessCategoryFromText(text) ?? 'component';
 }
 
 function parseCsvLine(line: string): string[] {
@@ -65,21 +59,23 @@ function parseCsvLine(line: string): string[] {
 }
 
 function normalizeCategory(raw: string | undefined, fallbackText: string): HardwareCategory {
-  if (!raw) return guessCategory(fallbackText);
-  const lower = raw.trim().toLowerCase();
+  if (!raw || !raw.trim()) return guessCategory(fallbackText);
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
   if (lower in CATEGORY_LABELS) return lower as HardwareCategory;
   for (const [k, label] of Object.entries(CATEGORY_LABELS)) {
-    if (label.toLowerCase().includes(lower) || lower.includes(k)) {
+    if (label.toLowerCase() === lower || label.toLowerCase().includes(lower)) {
       return k as HardwareCategory;
     }
   }
-  return guessCategory(fallbackText);
+  return trimmed;
 }
 
 function normalizeStatus(raw: string | undefined, fallback: HardwareStatus): HardwareStatus {
   if (!raw) return fallback;
   const lower = raw.trim().toLowerCase();
   if (lower.includes('install')) return 'installed';
+  if (lower.includes('loose') || lower.includes('desk') || lower.includes('bench')) return 'loose';
   if (lower.includes('stor') || lower.includes('spare')) return 'stored';
   if (lower.includes('loan')) return 'loaned';
   if (lower.includes('repair') || lower.includes('broken')) return 'needs-repair';
@@ -437,7 +433,7 @@ export const QuickImportModal: React.FC<QuickImportModalProps> = ({
                           </span>
                           {isDup && <span className="text-amber-700">· Duplicate tag</span>}
                           <span aria-hidden="true">·</span>
-                          <span>{CATEGORY_LABELS[item.category]}</span>
+                          <span>{getCategoryLabel(item.category)}</span>
                           {item.specs && (
                             <>
                               <span aria-hidden="true">·</span>

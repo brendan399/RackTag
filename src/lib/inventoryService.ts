@@ -3,10 +3,11 @@ import type {
   HardwareCategory,
   HardwareItem,
   HardwareStatus,
+  HistoryEvent,
   LocationType,
   StorageLocation,
 } from '../types/inventory';
-import { FIELD_LIMITS } from '../types/inventory';
+import { FIELD_LIMITS, STATUS_LABELS } from '../types/inventory';
 
 const LOCATIONS_STORAGE_KEY = 'racktag_locations_v1';
 const ITEMS_STORAGE_KEY = 'racktag_items_v1';
@@ -47,6 +48,21 @@ function sanitizeStringArray(arr: string[] | undefined, maxItems: number): strin
     .map((s) => String(s).trim().slice(0, FIELD_LIMITS.tagItemMaxLen))
     .filter((s) => s.length > 0)
     .slice(0, maxItems);
+}
+
+const MAX_HISTORY_EVENTS = 25;
+
+function appendHistory(existing: HistoryEvent[] | undefined, summary: string, timestamp?: string): HistoryEvent[] {
+  const entry: HistoryEvent = {
+    timestamp: timestamp || new Date().toISOString(),
+    summary: summary.slice(0, 180),
+  };
+  return [entry, ...(Array.isArray(existing) ? existing : [])].slice(0, MAX_HISTORY_EVENTS);
+}
+
+function shortLocName(label: string | undefined): string {
+  const trimmed = (label ?? '').trim();
+  return trimmed || 'Unassigned';
 }
 
 function readLocalState(): { locations: StorageLocation[]; items: HardwareItem[] } {
@@ -193,6 +209,7 @@ export async function updateLocation(id: string, input: LocationInput): Promise<
     description: clampStr(input.description, FIELD_LIMITS.locationDescMax),
     specs: clampStr(input.specs, FIELD_LIMITS.locationSpecsMax),
     qrPayload: existing?.qrPayload || buildQrDeepLink('loc', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+    isUnclaimed: false,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -272,6 +289,12 @@ export async function createHardwareItem(
     locationLabel: clampStr(input.locationLabel, FIELD_LIMITS.locationLabelMax),
     notes: clampStr(input.notes, FIELD_LIMITS.notesMax),
     qrPayload: buildQrDeepLink('item', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+    isUnclaimed: false,
+    history: appendHistory(
+      undefined,
+      `Added to ${shortLocName(input.locationLabel)} (${STATUS_LABELS[input.status]})`,
+      now
+    ),
     createdAt: now,
     updatedAt: now,
   };
@@ -302,6 +325,33 @@ export async function updateHardwareItem(id: string, input: HardwareInput): Prom
     Math.max(FIELD_LIMITS.quantityMin, Math.trunc(Number(input.quantity) || 1))
   );
 
+  let nextHistory = Array.isArray(existing?.history) ? existing.history : [];
+  const nextLocLabel = clampStr(input.locationLabel, FIELD_LIMITS.locationLabelMax);
+  const nextLocId = clampStr(input.locationId, FIELD_LIMITS.idMax);
+  if (existing) {
+    if (existing.isUnclaimed) {
+      nextHistory = appendHistory(
+        nextHistory,
+        `Claimed blank sticker as ${clampStr(input.name, FIELD_LIMITS.itemNameMax) || assetTag}`,
+        now
+      );
+    }
+    if (existing.locationId !== nextLocId) {
+      nextHistory = appendHistory(
+        nextHistory,
+        `Moved ${shortLocName(existing.locationLabel)} → ${shortLocName(nextLocLabel)}`,
+        now
+      );
+    }
+    if (existing.status !== input.status) {
+      nextHistory = appendHistory(
+        nextHistory,
+        `Status changed ${STATUS_LABELS[existing.status]} → ${STATUS_LABELS[input.status]}`,
+        now
+      );
+    }
+  }
+
   const updated: HardwareItem = {
     id,
     ownerId: 'local',
@@ -316,10 +366,12 @@ export async function updateHardwareItem(id: string, input: HardwareInput): Prom
     tags: sanitizeStringArray(input.tags, FIELD_LIMITS.tagsMaxItems),
     status: input.status,
     quantity,
-    locationId: clampStr(input.locationId, FIELD_LIMITS.idMax),
-    locationLabel: clampStr(input.locationLabel, FIELD_LIMITS.locationLabelMax),
+    locationId: nextLocId,
+    locationLabel: nextLocLabel,
     notes: clampStr(input.notes, FIELD_LIMITS.notesMax),
     qrPayload: existing?.qrPayload || buildQrDeepLink('item', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+    isUnclaimed: false,
+    history: nextHistory,
     createdAt: existing?.createdAt ?? now,
     updatedAt: now,
   };
@@ -350,12 +402,32 @@ export async function relocateHardwareItem(
   const existing = state.items.find((i) => i.id === id);
   if (!existing) return;
 
+  const now = new Date().toISOString();
+  const nextLocId = clampStr(locationId, FIELD_LIMITS.idMax);
+  const nextLocLabel = clampStr(locationLabel, FIELD_LIMITS.locationLabelMax);
+  let nextHistory = Array.isArray(existing.history) ? existing.history : [];
+  if (existing.locationId !== nextLocId) {
+    nextHistory = appendHistory(
+      nextHistory,
+      `Moved ${shortLocName(existing.locationLabel)} → ${shortLocName(nextLocLabel)}`,
+      now
+    );
+  }
+  if (existing.status !== status) {
+    nextHistory = appendHistory(
+      nextHistory,
+      `Status changed ${STATUS_LABELS[existing.status]} → ${STATUS_LABELS[status]}`,
+      now
+    );
+  }
+
   const updated: HardwareItem = {
     ...existing,
     status,
-    locationId: clampStr(locationId, FIELD_LIMITS.idMax),
-    locationLabel: clampStr(locationLabel, FIELD_LIMITS.locationLabelMax),
-    updatedAt: new Date().toISOString(),
+    locationId: nextLocId,
+    locationLabel: nextLocLabel,
+    history: nextHistory,
+    updatedAt: now,
   };
 
   writeLocalState(
@@ -383,10 +455,13 @@ export function normalizeCodeForCompare(raw: string): string {
     .slice(0, FIELD_LIMITS.codeMax);
 }
 
-export function getNextAssetTag(items: HardwareItem[]): string {
+export function getNextAssetTag(items: HardwareItem[], prefix = 'HW'): string {
+  const safePrefix = (prefix.trim().toUpperCase().replace(/[^A-Z0-9_-]+/g, '') || 'HW').slice(0, 12);
+  const escaped = safePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`^${escaped}-(\\d+)$`, 'i');
   let maxNum = 100;
   for (const item of items) {
-    const match = item.assetTag.match(/^HW-(\d+)$/i);
+    const match = item.assetTag.match(regex);
     if (match) {
       const n = Number(match[1]);
       if (Number.isFinite(n) && n > maxNum) {
@@ -394,12 +469,19 @@ export function getNextAssetTag(items: HardwareItem[]): string {
       }
     }
   }
-  return `HW-${maxNum + 1}`;
+  return `${safePrefix}-${maxNum + 1}`;
 }
 
-export function getNextLocationCode(locations: StorageLocation[], locationType: LocationType): string {
-  const prefix = locationType === 'machine' ? 'RIG' : 'BOX';
-  const regex = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+export function getNextLocationCode(
+  locations: StorageLocation[],
+  locationType: LocationType,
+  customPrefix?: string
+): string {
+  const fallback = locationType === 'machine' ? 'RIG' : 'BOX';
+  const raw = (customPrefix ?? '').trim().toUpperCase().replace(/[^A-Z0-9_-]+/g, '').slice(0, 12);
+  const prefix = raw || fallback;
+  const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const regex = new RegExp(`^${escaped}-(\\d+)$`, 'i');
   let maxNum = 0;
   for (const loc of locations) {
     const match = loc.code.match(regex);
@@ -508,6 +590,200 @@ export async function deleteHardwareItem(id: string): Promise<void> {
     await fetch(`/api/hardware/${encodeURIComponent(id)}`, { method: 'DELETE' });
   } catch {
     // Offline fallback
+  }
+}
+
+export async function restoreHardwareItem(item: HardwareItem): Promise<void> {
+  const state = readLocalState();
+  if (state.items.some((i) => i.id === item.id)) return;
+  writeLocalState(state.locations, [item, ...state.items]);
+  try {
+    await fetch('/api/hardware', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(item),
+    });
+  } catch {
+    // Offline fallback preserved
+  }
+}
+
+export async function restoreLocation(loc: StorageLocation): Promise<void> {
+  const state = readLocalState();
+  if (state.locations.some((l) => l.id === loc.id)) return;
+  writeLocalState([loc, ...state.locations], state.items);
+  try {
+    await fetch('/api/locations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(loc),
+    });
+  } catch {
+    // Offline fallback preserved
+  }
+}
+
+export async function bulkRelocateHardwareItems(
+  ids: string[],
+  status: HardwareStatus,
+  locationId: string,
+  locationLabel: string
+): Promise<number> {
+  if (ids.length === 0) return 0;
+  const idSet = new Set(ids);
+  const state = readLocalState();
+  const now = new Date().toISOString();
+  const nextLocId = clampStr(locationId, FIELD_LIMITS.idMax);
+  const nextLocLabel = clampStr(locationLabel, FIELD_LIMITS.locationLabelMax);
+  const changed: HardwareItem[] = [];
+
+  const nextItems = state.items.map((item) => {
+    if (!idSet.has(item.id)) return item;
+    let nextHistory = Array.isArray(item.history) ? item.history : [];
+    if (item.locationId !== nextLocId) {
+      nextHistory = appendHistory(
+        nextHistory,
+        `Bulk moved ${shortLocName(item.locationLabel)} → ${shortLocName(nextLocLabel)}`,
+        now
+      );
+    }
+    if (item.status !== status) {
+      nextHistory = appendHistory(
+        nextHistory,
+        `Status changed ${STATUS_LABELS[item.status]} → ${STATUS_LABELS[status]}`,
+        now
+      );
+    }
+    const updated: HardwareItem = {
+      ...item,
+      status,
+      locationId: nextLocId,
+      locationLabel: nextLocLabel,
+      history: nextHistory,
+      updatedAt: now,
+    };
+    changed.push(updated);
+    return updated;
+  });
+
+  writeLocalState(state.locations, nextItems);
+
+  await Promise.all(
+    changed.map(async (item) => {
+      try {
+        await fetch(`/api/hardware/${encodeURIComponent(item.id)}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(item),
+        });
+      } catch {
+        // Offline fallback preserved
+      }
+    })
+  );
+
+  return changed.length;
+}
+
+export async function generateBlankStickers(
+  kind: 'item' | 'loc',
+  count: number,
+  locationType: LocationType = 'box',
+  prefix?: string
+): Promise<{ items: HardwareItem[]; locations: StorageLocation[] }> {
+  const safeCount = Math.max(1, Math.min(40, Math.trunc(count) || 1));
+  const state = readLocalState();
+  const now = new Date().toISOString();
+
+  if (kind === 'item') {
+    const createdItems: HardwareItem[] = [];
+    const runningItems = [...state.items];
+    for (let i = 0; i < safeCount; i++) {
+      const id = generateDocId('hw');
+      const assetTag = getNextAssetTag(runningItems, prefix);
+      const record: HardwareItem = {
+        id,
+        ownerId: 'local',
+        assetTag,
+        name: `Unclaimed Tag ${assetTag}`,
+        category: 'other',
+        manufacturer: '',
+        model: '',
+        serialNumber: '',
+        specs: '',
+        ports: [],
+        tags: ['unclaimed'],
+        status: 'stored',
+        quantity: 1,
+        locationId: '',
+        locationLabel: '',
+        notes: '',
+        qrPayload: buildQrDeepLink('item', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+        isUnclaimed: true,
+        history: appendHistory(undefined, 'Pre-printed blank QR sticker created', now),
+        createdAt: now,
+        updatedAt: now,
+      };
+      createdItems.push(record);
+      runningItems.unshift(record);
+    }
+
+    writeLocalState(state.locations, runningItems);
+    try {
+      await fetch('/api/inventory/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ locations: [], hardwareItems: createdItems }),
+      });
+    } catch {
+      // Offline fallback preserved
+    }
+    return { items: createdItems, locations: [] };
+  }
+
+  const createdLocs: StorageLocation[] = [];
+  const runningLocs = [...state.locations];
+  for (let i = 0; i < safeCount; i++) {
+    const id = generateDocId('loc');
+    const code = getNextLocationCode(runningLocs, locationType, prefix);
+    const record: StorageLocation = {
+      id,
+      ownerId: 'local',
+      code,
+      name: `Unclaimed ${locationType === 'machine' ? 'Node' : 'Box'} ${code}`,
+      locationType,
+      room: '',
+      position: '',
+      description: '',
+      specs: '',
+      qrPayload: buildQrDeepLink('loc', id).slice(0, FIELD_LIMITS.qrPayloadMax),
+      isUnclaimed: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    createdLocs.push(record);
+    runningLocs.unshift(record);
+  }
+
+  writeLocalState(runningLocs, state.items);
+  try {
+    await fetch('/api/inventory/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ locations: createdLocs, hardwareItems: [] }),
+    });
+  } catch {
+    // Offline fallback preserved
+  }
+  return { items: [], locations: createdLocs };
+}
+
+export async function clearAllInventory(): Promise<void> {
+  writeLocalState([], []);
+  try {
+    await fetch('/api/inventory/clear', { method: 'POST' });
+  } catch {
+    // Offline fallback preserved
   }
 }
 

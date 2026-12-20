@@ -1,5 +1,5 @@
 import type { HardwareItem, StorageLocation } from '../types/inventory';
-import { CATEGORY_LABELS, LOCATION_TYPE_LABELS, STATUS_LABELS } from '../types/inventory';
+import { LOCATION_TYPE_LABELS, STATUS_LABELS, getCategoryLabel } from '../types/inventory';
 
 export type AgentTarget = 'hermes' | 'radako' | 'json' | 'csv';
 
@@ -19,7 +19,7 @@ export function buildAgentContext(
 ): { filename: string; mimeType: string; content: string } {
   const filteredItems = items.filter((item) => {
     if (item.status === 'installed') return options.includeInstalled;
-    if (item.status === 'stored') return options.includeStored;
+    if (item.status === 'stored' || item.status === 'loose') return options.includeStored;
     return options.includeOtherStatuses;
   });
 
@@ -108,7 +108,7 @@ export function buildAgentContext(
       return [
         item.assetTag,
         item.name,
-        CATEGORY_LABELS[item.category] || item.category,
+        getCategoryLabel(item.category),
         item.manufacturer,
         item.model,
         item.quantity,
@@ -132,10 +132,11 @@ export function buildAgentContext(
 
   const machines = locations.filter((l) => l.locationType === 'machine');
   const storageBoxes = locations.filter((l) => l.locationType !== 'machine');
+  const looseItems = filteredItems.filter((i) => i.status === 'loose');
   const spareItems = filteredItems.filter((i) => i.status === 'stored');
   const installedItems = filteredItems.filter((i) => i.status === 'installed');
   const otherItems = filteredItems.filter(
-    (i) => i.status !== 'stored' && i.status !== 'installed'
+    (i) => i.status !== 'loose' && i.status !== 'stored' && i.status !== 'installed'
   );
 
   const formatItemLine = (item: HardwareItem) => {
@@ -144,7 +145,7 @@ export function buildAgentContext(
       ? `${loc.code} (${loc.name}${loc.room ? ` · ${loc.room}` : ''}${loc.position ? ` · ${loc.position}` : ''})`
       : item.locationLabel || 'Unassigned';
     const parts = [
-      `- **[${item.assetTag}] ${item.name}** (x${item.quantity}, ${CATEGORY_LABELS[item.category]}, ${STATUS_LABELS[item.status]})`,
+      `- **[${item.assetTag}] ${item.name}** (x${item.quantity}, ${getCategoryLabel(item.category)}, ${STATUS_LABELS[item.status]})`,
       item.manufacturer || item.model
         ? `  - Model: ${[item.manufacturer, item.model].filter(Boolean).join(' ')}`
         : '',
@@ -196,6 +197,11 @@ export function buildAgentContext(
           .join('\n')
       : '';
 
+  const looseSection = looseItems.length
+    ? `\n## Loose / On Desk Hardware (${looseItems.length})\n` +
+      looseItems.map(formatItemLine).join('\n')
+    : '';
+
   const spareSection = spareItems.length
     ? `\n## Spare / Stored Hardware (${spareItems.length})\n` +
       spareItems.map(formatItemLine).join('\n')
@@ -216,6 +222,7 @@ export function buildAgentContext(
     goalBlock,
     machinesSection,
     boxesSection,
+    looseSection,
     spareSection,
     installedSection,
     otherSection,

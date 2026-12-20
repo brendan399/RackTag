@@ -1,16 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRightLeft,
   Box,
   Camera,
+  CheckSquare,
   Cpu,
   HardDrive,
   ListPlus,
   MapPin,
   Plus,
+  Printer,
   QrCode,
+  RotateCcw,
   Search,
   Server,
+  Settings,
   Share2,
+  Square,
+  Trash2,
   Upload,
   WifiOff,
 } from 'lucide-react';
@@ -25,32 +33,42 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import type { PrintableStickerData } from './components/QRStickerCard';
 import { QRScannerModal } from './components/QRScannerModal';
 import { QuickImportModal } from './components/QuickImportModal';
+import { SettingsView } from './components/SettingsView';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
+  bulkRelocateHardwareItems,
+  clearAllInventory,
   getNextAssetTag,
   getNextLocationCode,
   importPortableBackup,
+  restoreHardwareItem,
+  restoreLocation,
   seedHomelabStarter,
   subscribeInventory,
   syncInventoryFromServer,
 } from './lib/inventoryService';
-import { getItemPhoto } from './lib/photoStore';
-import { parseQrPayload } from './lib/qr';
+import { getItemPhoto, saveItemPhoto } from './lib/photoStore';
+import { parseQrPayload, resolveEffectiveQrPayload, setQrBaseUrl } from './lib/qr';
 import type { ParsedScanTarget } from './lib/qr';
 import type {
+  AppSettings,
   HardwareCategory,
   HardwareItem,
   HardwareStatus,
+  ServerEnvStatus,
   StickerSize,
   StorageLocation,
+  StorageStats,
 } from './types/inventory';
 import {
-  CATEGORY_LABELS,
+  DEFAULT_APP_SETTINGS,
   LOCATION_TYPE_LABELS,
   STATUS_LABELS,
+  collectCategoryOptions,
+  getCategoryLabel,
 } from './types/inventory';
 
-type ActiveView = 'inventory' | 'locations' | 'print' | 'share';
+type ActiveView = 'inventory' | 'locations' | 'print' | 'share' | 'settings';
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -61,11 +79,36 @@ export default function App() {
   const [seeding, setSeeding] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
 
+  const [appSettings, setAppSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [envStatus, setEnvStatus] = useState<ServerEnvStatus>({
+    geminiKeySet: false,
+    openaiKeySet: false,
+    aiKeySet: false,
+  });
+  const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
+
   const [activeView, setActiveView] = useState<ActiveView>('inventory');
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | HardwareStatus>('all');
   const [categoryFilter, setCategoryFilter] = useState<'all' | HardwareCategory>('all');
+  const [locationFilter, setLocationFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<'updated' | 'tag' | 'name' | 'quantity'>('updated');
   const [locationTabFilter, setLocationTabFilter] = useState<'all' | 'box' | 'machine'>('all');
+
+  // Multi-select bulk move & print state
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedItemIds, setSelectedItemIds] = useState<Set<string>>(new Set());
+  const [bulkTargetLocId, setBulkTargetLocId] = useState('');
+  const [bulkBusy, setBulkBusy] = useState(false);
+
+  // Undo delete toast & clear-all confirmation state
+  const [undoEntry, setUndoEntry] = useState<
+    | { kind: 'item'; item: HardwareItem; photoUrl: string | null }
+    | { kind: 'loc'; location: StorageLocation }
+    | null
+  >(null);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
 
   const [captureModalOpen, setCaptureModalOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<HardwareItem | null>(null);
@@ -90,6 +133,29 @@ export default function App() {
 
   const [thumbMap, setThumbMap] = useState<Record<string, string>>({});
 
+  const refreshSettings = useCallback(async (applySort = false) => {
+    try {
+      const resp = await fetch('/api/settings');
+      if (!resp.ok) return;
+      const data = (await resp.json()) as {
+        settings?: AppSettings;
+        envStatus?: ServerEnvStatus;
+        storageStats?: StorageStats;
+      };
+      if (data.settings) {
+        setAppSettings(data.settings);
+        setQrBaseUrl(data.settings.qrBaseUrl || '');
+        if (applySort && data.settings.defaultSort) {
+          setSortBy(data.settings.defaultSort);
+        }
+      }
+      if (data.envStatus) setEnvStatus(data.envStatus);
+      if (data.storageStats) setStorageStats(data.storageStats);
+    } catch {
+      // Offline: keep defaults / localStorage QR host
+    }
+  }, []);
+
   useEffect(() => {
     const unsubscribe = subscribeInventory((state) => {
       setLocations(state.locations);
@@ -98,8 +164,16 @@ export default function App() {
     void syncInventoryFromServer().finally(() => {
       setDataLoading(false);
     });
+    void refreshSettings(true);
     return unsubscribe;
-  }, []);
+  }, [refreshSettings]);
+
+  // Refresh storage stats when opening Settings
+  useEffect(() => {
+    if (activeView === 'settings') {
+      void refreshSettings(false);
+    }
+  }, [activeView, refreshSettings]);
 
   // Hydrate hardware thumbnails (from IndexedDB or local self-hosted server)
   useEffect(() => {
@@ -187,15 +261,28 @@ export default function App() {
     setPrintJob(null);
   }, []);
 
-  const nextAssetTag = useMemo(() => getNextAssetTag(items), [items]);
-  const nextBoxCode = useMemo(() => getNextLocationCode(locations, 'box'), [locations]);
-  const nextRigCode = useMemo(() => getNextLocationCode(locations, 'machine'), [locations]);
+  const nextAssetTag = useMemo(
+    () => getNextAssetTag(items, appSettings.assetTagPrefix),
+    [items, appSettings.assetTagPrefix]
+  );
+  const nextBoxCode = useMemo(
+    () => getNextLocationCode(locations, 'box', appSettings.boxCodePrefix),
+    [locations, appSettings.boxCodePrefix]
+  );
+  const nextRigCode = useMemo(
+    () => getNextLocationCode(locations, 'machine', appSettings.rigCodePrefix),
+    [locations, appSettings.rigCodePrefix]
+  );
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return items.filter((item) => {
+    const list = items.filter((item) => {
       if (statusFilter !== 'all' && item.status !== statusFilter) return false;
       if (categoryFilter !== 'all' && item.category !== categoryFilter) return false;
+      if (locationFilter === 'unassigned' && item.locationId) return false;
+      if (locationFilter !== 'all' && locationFilter !== 'unassigned' && item.locationId !== locationFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.name.toLowerCase().includes(q) ||
@@ -207,7 +294,111 @@ export default function App() {
         item.tags.some((t) => t.toLowerCase().includes(q))
       );
     });
-  }, [items, searchQuery, statusFilter, categoryFilter]);
+
+    const sorted = [...list];
+    sorted.sort((a, b) => {
+      if (sortBy === 'tag') {
+        return a.assetTag.localeCompare(b.assetTag, undefined, { numeric: true, sensitivity: 'base' });
+      }
+      if (sortBy === 'name') {
+        return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      }
+      if (sortBy === 'quantity') {
+        return b.quantity - a.quantity;
+      }
+      const timeA = String(a.updatedAt ?? a.createdAt ?? '');
+      const timeB = String(b.updatedAt ?? b.createdAt ?? '');
+      return timeB.localeCompare(timeA);
+    });
+    return sorted;
+  }, [items, searchQuery, statusFilter, categoryFilter, locationFilter, sortBy]);
+
+  const toggleSelectItem = (id: string) => {
+    setSelectedItemIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleBulkMove = async () => {
+    if (selectedItemIds.size === 0) return;
+    setBulkBusy(true);
+    try {
+      const targetLoc = locations.find((l) => l.id === bulkTargetLocId);
+      const nextStatus: HardwareStatus =
+        targetLoc?.locationType === 'machine'
+          ? 'installed'
+          : targetLoc?.locationType === 'desk'
+          ? 'loose'
+          : 'stored';
+      const label = targetLoc ? `${targetLoc.code} · ${targetLoc.name}` : '';
+      const count = await bulkRelocateHardwareItems(
+        Array.from(selectedItemIds),
+        nextStatus,
+        targetLoc ? targetLoc.id : '',
+        label
+      );
+      setImportNotice(
+        `Moved ${count} item${count === 1 ? '' : 's'} to ${targetLoc ? `${targetLoc.code} · ${targetLoc.name}` : 'Unassigned'}.`
+      );
+      setTimeout(() => setImportNotice(null), 4000);
+      setSelectedItemIds(new Set());
+      setSelectMode(false);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkPrint = () => {
+    const selected = items.filter((i) => selectedItemIds.has(i.id));
+    if (selected.length === 0) return;
+    const stickers: PrintableStickerData[] = selected.map((item) => ({
+      key: `item:${item.id}`,
+      code: item.assetTag,
+      title: item.name,
+      subtitle: [item.manufacturer, item.model].filter(Boolean).join(' ') || getCategoryLabel(item.category),
+      metaLine: item.locationLabel || 'Unassigned',
+      qrPayload: resolveEffectiveQrPayload('item', item.id, item.qrPayload),
+      kindLabel: 'Hardware Asset',
+      minimal: true,
+    }));
+    handlePrintStickers(stickers, 'sheet');
+  };
+
+  const handleUndoDelete = async () => {
+    if (!undoEntry) return;
+    const entry = undoEntry;
+    setUndoEntry(null);
+    if (entry.kind === 'item') {
+      await restoreHardwareItem(entry.item);
+      if (entry.photoUrl) {
+        await saveItemPhoto(entry.item.id, entry.photoUrl);
+        setThumbMap((prev) => ({ ...prev, [entry.item.id]: entry.photoUrl! }));
+      }
+      setImportNotice(`Restored ${entry.item.assetTag} (${entry.item.name}).`);
+    } else {
+      await restoreLocation(entry.location);
+      setImportNotice(`Restored ${entry.location.code} (${entry.location.name}).`);
+    }
+    setTimeout(() => setImportNotice(null), 3500);
+  };
+
+  const handleConfirmClearAll = async () => {
+    setClearingAll(true);
+    try {
+      await clearAllInventory();
+      setThumbMap({});
+      setSelectedItemIds(new Set());
+      setSelectMode(false);
+      setClearConfirmOpen(false);
+      setImportNotice('Cleared all hardware items and locations. Ready for a fresh start.');
+      setTimeout(() => setImportNotice(null), 4000);
+    } finally {
+      setClearingAll(false);
+    }
+  };
 
   const filteredLocations = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -244,9 +435,7 @@ export default function App() {
     }
   };
 
-  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+  const importJsonFile = async (file: File) => {
     try {
       const text = await file.text();
       const result = await importPortableBackup(text);
@@ -254,12 +443,42 @@ export default function App() {
         `Imported ${result.addedItems} hardware item${result.addedItems === 1 ? '' : 's'} and ${result.addedLocations} location${result.addedLocations === 1 ? '' : 's'}.`
       );
       setTimeout(() => setImportNotice(null), 4000);
+      void refreshSettings(false);
     } catch {
       setImportNotice('Could not parse that JSON backup file.');
       setTimeout(() => setImportNotice(null), 4000);
     }
+  };
+
+  const handleImportJson = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await importJsonFile(file);
     e.target.value = '';
   };
+
+  const handleQrBaseUrlSaved = useCallback(async (url: string) => {
+    setAppSettings((prev) => ({ ...prev, qrBaseUrl: url }));
+    try {
+      const resp = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ qrBaseUrl: url }),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as {
+          settings?: AppSettings;
+          envStatus?: ServerEnvStatus;
+          storageStats?: StorageStats;
+        };
+        if (data.settings) setAppSettings(data.settings);
+        if (data.envStatus) setEnvStatus(data.envStatus);
+        if (data.storageStats) setStorageStats(data.storageStats);
+      }
+    } catch {
+      // Offline: localStorage copy already updated
+    }
+  }, []);
 
   const openNewCapture = (defaultLocationId = '') => {
     setEditingItem(null);
@@ -306,7 +525,20 @@ export default function App() {
             ))}
           </nav>
 
-          <div className="shrink-0">
+          <div className="shrink-0 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveView('settings')}
+              className={`min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border transition-colors shrink-0 ${
+                activeView === 'settings'
+                  ? 'border-blue-600 bg-blue-50 text-blue-700'
+                  : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+              }`}
+              aria-label="Settings"
+              title="Settings"
+            >
+              <Settings className="w-4 h-4" />
+            </button>
             <button
               type="button"
               onClick={() => openNewCapture()}
@@ -364,6 +596,16 @@ export default function App() {
                 className="hidden"
               />
             </label>
+            {(items.length > 0 || locations.length > 0) && (
+              <button
+                type="button"
+                onClick={() => setClearConfirmOpen(true)}
+                className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-red-600 hover:bg-red-50 hover:border-red-200 transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Clear Data
+              </button>
+            )}
             <span className="hidden sm:inline text-slate-400">Local Self-Hosted Storage</span>
           </div>
         </div>
@@ -428,6 +670,7 @@ export default function App() {
                   {(
                     [
                       ['all', 'All'],
+                      ['loose', 'Loose'],
                       ['stored', 'In Storage'],
                       ['installed', 'Installed'],
                     ] as const
@@ -454,14 +697,120 @@ export default function App() {
                   aria-label="Filter by category"
                 >
                   <option value="all">All Categories</option>
-                  {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
-                    <option key={k} value={k}>
-                      {label}
+                  {collectCategoryOptions(items).map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
+
+                <select
+                  value={locationFilter}
+                  onChange={(e) => setLocationFilter(e.target.value)}
+                  className="min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-800 max-w-[190px]"
+                  aria-label="Filter by box or machine"
+                >
+                  <option value="all">All Boxes &amp; Rigs</option>
+                  <option value="unassigned">Unassigned</option>
+                  {locations.map((loc) => (
+                    <option key={loc.id} value={loc.id}>
+                      {loc.code} · {loc.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as 'updated' | 'tag' | 'name' | 'quantity')}
+                  className="min-h-[44px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-800"
+                  aria-label="Sort hardware"
+                >
+                  <option value="updated">Sort: Recent</option>
+                  <option value="tag">Sort: Asset Tag</option>
+                  <option value="name">Sort: Name A–Z</option>
+                  <option value="quantity">Sort: Quantity</option>
+                </select>
+
+                {items.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectMode((prev) => !prev);
+                      setSelectedItemIds(new Set());
+                    }}
+                    className={`inline-flex items-center gap-1.5 min-h-[44px] px-3.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                      selectMode
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                    }`}
+                  >
+                    <CheckSquare className="w-3.5 h-3.5" />
+                    {selectMode ? 'Done Selecting' : 'Select'}
+                  </button>
+                )}
               </div>
             </div>
+
+            {/* Bulk Move & Print Bar */}
+            {selectMode && (
+              <div className="bg-slate-900 text-white rounded-2xl p-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold tabular-nums">
+                    {selectedItemIds.size} selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedItemIds(new Set(filteredItems.map((i) => i.id)))}
+                    className="min-h-[34px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium"
+                  >
+                    Select Visible ({filteredItems.length})
+                  </button>
+                  {selectedItemIds.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedItemIds(new Set())}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-medium"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={bulkTargetLocId}
+                    onChange={(e) => setBulkTargetLocId(e.target.value)}
+                    className="min-h-[38px] px-3 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white"
+                    aria-label="Destination box or machine"
+                  >
+                    <option value="">Unassigned (Storage)</option>
+                    {locations.map((loc) => (
+                      <option key={loc.id} value={loc.id}>
+                        [{loc.code}] {loc.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={bulkBusy || selectedItemIds.size === 0}
+                    onClick={() => void handleBulkMove()}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium disabled:opacity-50"
+                  >
+                    <ArrowRightLeft className="w-3.5 h-3.5" />
+                    Move Selected
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedItemIds.size === 0}
+                    onClick={handleBulkPrint}
+                    className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 rounded-xl bg-white text-slate-900 hover:bg-slate-100 text-xs font-medium disabled:opacity-50"
+                  >
+                    <Printer className="w-3.5 h-3.5" />
+                    Print Stickers
+                  </button>
+                </div>
+              </div>
+            )}
 
             {dataLoading && items.length === 0 ? (
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -479,7 +828,7 @@ export default function App() {
                   <p className="text-sm text-slate-600">
                     {items.length === 0
                       ? 'Snap a photo of your first GPU, drive, or SBC to print a QR sticker, or load a starter setup with Unraid, Proxmox, and sample boxes.'
-                      : 'Try clearing your search or status filter.'}
+                      : 'Try clearing your search or filters.'}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center justify-center gap-3 pt-1">
@@ -511,17 +860,37 @@ export default function App() {
                   const loc = item.locationId
                     ? locations.find((l) => l.id === item.locationId)
                     : undefined;
+                  const isSelected = selectedItemIds.has(item.id);
                   return (
                     <button
                       key={item.id}
                       type="button"
                       onClick={() => {
-                        setInspectedLocation(null);
-                        setInspectedItem(item);
+                        if (selectMode) {
+                          toggleSelectItem(item.id);
+                        } else {
+                          setInspectedLocation(null);
+                          setInspectedItem(item);
+                        }
                       }}
-                      className="group bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-4 text-left transition-colors flex flex-col justify-between gap-3"
+                      className={`group rounded-2xl p-4 text-left transition-colors flex flex-col justify-between gap-3 border ${
+                        isSelected
+                          ? 'bg-blue-50/40 border-blue-600 ring-2 ring-blue-600/15'
+                          : item.isUnclaimed
+                          ? 'bg-white border-dashed border-slate-300 hover:border-blue-400'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
                     >
                       <div className="flex items-start gap-3.5">
+                        {selectMode && (
+                          <span className="mt-1 shrink-0 text-blue-600">
+                            {isSelected ? (
+                              <CheckSquare className="w-5 h-5" />
+                            ) : (
+                              <Square className="w-5 h-5 text-slate-300" />
+                            )}
+                          </span>
+                        )}
                         <div className="w-16 h-16 rounded-xl border border-slate-200 bg-slate-50 overflow-hidden shrink-0 flex items-center justify-center">
                           {thumb ? (
                             <img
@@ -540,7 +909,9 @@ export default function App() {
                               {item.assetTag}
                             </span>
                             <span aria-hidden="true">·</span>
-                            <span className="truncate">{CATEGORY_LABELS[item.category]}</span>
+                            <span className="truncate">
+                              {item.isUnclaimed ? 'Blank Sticker' : getCategoryLabel(item.category)}
+                            </span>
                           </div>
                           <h3 className="text-sm font-semibold text-slate-900 line-clamp-2 mt-0.5 group-hover:text-blue-600 transition-colors">
                             {item.name}
@@ -561,7 +932,7 @@ export default function App() {
                           </span>
                         </span>
                         <span className="font-medium text-slate-700 whitespace-nowrap shrink-0 tabular-nums">
-                          {STATUS_LABELS[item.status]} · x{item.quantity}
+                          {item.isUnclaimed ? 'Scan to claim' : `${STATUS_LABELS[item.status]} · x${item.quantity}`}
                         </span>
                       </div>
                     </button>
@@ -631,12 +1002,16 @@ export default function App() {
                         setInspectedItem(null);
                         setInspectedLocation(loc);
                       }}
-                      className="group bg-white border border-slate-200 hover:border-slate-300 rounded-2xl p-5 text-left transition-colors flex flex-col justify-between gap-4"
+                      className={`group bg-white rounded-2xl p-5 text-left transition-colors flex flex-col justify-between gap-4 border ${
+                        loc.isUnclaimed
+                          ? 'border-dashed border-slate-300 hover:border-blue-400'
+                          : 'border-slate-200 hover:border-slate-300'
+                      }`}
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
                           <span className="font-mono font-semibold text-slate-800">{loc.code}</span>
-                          <span>{LOCATION_TYPE_LABELS[loc.locationType]}</span>
+                          <span>{loc.isUnclaimed ? 'Blank Sticker' : LOCATION_TYPE_LABELS[loc.locationType]}</span>
                         </div>
                         <h3 className="text-base font-semibold text-slate-900 mt-1 group-hover:text-blue-600 transition-colors">
                           {loc.name}
@@ -653,9 +1028,11 @@ export default function App() {
 
                       <div className="pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
                         <span className="font-medium text-slate-700 tabular-nums">
-                          {count} hardware item{count === 1 ? '' : 's'}
+                          {loc.isUnclaimed ? 'Unclaimed box' : `${count} hardware item${count === 1 ? '' : 's'}`}
                         </span>
-                        <span className="text-blue-600 font-medium">Open QR &amp; Contents</span>
+                        <span className="text-blue-600 font-medium">
+                          {loc.isUnclaimed ? 'Claim & Edit' : 'Open QR & Contents'}
+                        </span>
                       </div>
                     </button>
                   );
@@ -669,12 +1046,43 @@ export default function App() {
           <PrintStudioView
             items={items}
             locations={locations}
+            defaultMinimal={appSettings.defaultStickerMinimal}
+            defaultSize={appSettings.defaultStickerSize}
+            assetTagPrefix={appSettings.assetTagPrefix}
+            boxCodePrefix={appSettings.boxCodePrefix}
+            qrBaseUrl={appSettings.qrBaseUrl}
+            onQrBaseUrlSaved={(url) => void handleQrBaseUrlSaved(url)}
             onPrintStickers={handlePrintStickers}
           />
         )}
 
         {activeView === 'share' && (
-          <AgentShareView items={items} locations={locations} />
+          <AgentShareView
+            items={items}
+            locations={locations}
+            aiProvider={appSettings.aiProvider}
+            onOpenSettings={() => setActiveView('settings')}
+          />
+        )}
+
+        {activeView === 'settings' && (
+          <SettingsView
+            settings={appSettings}
+            envStatus={envStatus}
+            storageStats={storageStats}
+            items={items}
+            locations={locations}
+            onSettingsSaved={(next, env, stats) => {
+              setAppSettings(next);
+              setEnvStatus(env);
+              setStorageStats(stats);
+              setQrBaseUrl(next.qrBaseUrl || '');
+              setSortBy(next.defaultSort);
+            }}
+            onImportJsonFile={importJsonFile}
+            onRequestClearData={() => setClearConfirmOpen(true)}
+            onLoadStarter={handleLoadStarter}
+          />
         )}
       </main>
 
@@ -742,6 +1150,13 @@ export default function App() {
         duplicateSource={duplicateSource}
         defaultLocationId={captureDefaultLocId}
         nextAssetTag={nextAssetTag}
+        aiProvider={appSettings.aiProvider}
+        autoIdentifyPhotos={appSettings.autoIdentifyPhotos}
+        photoMaxDimension={appSettings.photoMaxDimension}
+        assetTagPrefix={appSettings.assetTagPrefix}
+        warnDuplicateTags={appSettings.warnDuplicateTags}
+        defaultOpenStickerAfterSave={appSettings.defaultOpenStickerAfterSave}
+        defaultContinuousSnap={appSettings.defaultContinuousSnap}
         onClose={() => {
           setCaptureModalOpen(false);
           setEditingItem(null);
@@ -771,6 +1186,9 @@ export default function App() {
         existingLocations={locations}
         nextBoxCode={nextBoxCode}
         nextRigCode={nextRigCode}
+        boxCodePrefix={appSettings.boxCodePrefix}
+        rigCodePrefix={appSettings.rigCodePrefix}
+        warnDuplicateTags={appSettings.warnDuplicateTags}
         onClose={() => {
           setLocationModalOpen(false);
           setEditingLocation(null);
@@ -846,7 +1264,84 @@ export default function App() {
           setInspectedLocation(loc);
         }}
         onPrintSticker={(sticker) => handlePrintStickers([sticker], '2.25x1.25')}
+        onItemDeleted={(deletedItem, photoUrl) => {
+          setUndoEntry({ kind: 'item', item: deletedItem, photoUrl });
+          setTimeout(() => {
+            setUndoEntry((prev) =>
+              prev && prev.kind === 'item' && prev.item.id === deletedItem.id ? null : prev
+            );
+          }, 8000);
+        }}
+        onLocationDeleted={(deletedLoc) => {
+          setUndoEntry({ kind: 'loc', location: deletedLoc });
+          setTimeout(() => {
+            setUndoEntry((prev) =>
+              prev && prev.kind === 'loc' && prev.location.id === deletedLoc.id ? null : prev
+            );
+          }, 8000);
+        }}
       />
+
+      {/* Undo Delete Toast */}
+      {undoEntry && (
+        <div className="no-print fixed bottom-20 md:bottom-6 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 rounded-2xl bg-slate-900 text-white px-4 py-3 shadow-2xl border border-slate-700 max-w-[92vw]">
+          <span className="text-xs sm:text-sm truncate">
+            Deleted{' '}
+            <span className="font-mono font-semibold">
+              {undoEntry.kind === 'item' ? undoEntry.item.assetTag : undoEntry.location.code}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleUndoDelete()}
+            className="inline-flex items-center gap-1.5 min-h-[34px] px-3 rounded-lg bg-blue-600 hover:bg-blue-500 text-xs font-semibold text-white whitespace-nowrap shrink-0"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Undo
+          </button>
+        </div>
+      )}
+
+      {/* Clear All Data Confirmation Modal */}
+      {clearConfirmOpen && (
+        <div
+          className="no-print fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/60 backdrop-blur-sm p-4"
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-red-600" />
+              </div>
+              <div>
+                <h3 className="text-base font-semibold text-slate-900">Clear all inventory data?</h3>
+                <p className="text-sm text-slate-600 mt-1 leading-snug">
+                  This removes all {items.length} hardware item{items.length === 1 ? '' : 's'}, {locations.length} location{locations.length === 1 ? '' : 's'}, and saved photos so you can start completely fresh.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={clearingAll}
+                onClick={() => setClearConfirmOpen(false)}
+                className="min-h-[42px] px-4 rounded-xl border border-slate-200 bg-white text-sm font-medium text-slate-700 hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={clearingAll}
+                onClick={() => void handleConfirmClearAll()}
+                className="min-h-[42px] px-4 rounded-xl bg-red-600 text-white text-sm font-medium hover:bg-red-700 disabled:opacity-50"
+              >
+                {clearingAll ? 'Clearing...' : 'Clear Everything'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       </div>
 
       <PrintPortal job={printJob} onFinished={handlePrintFinished} />
