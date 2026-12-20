@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { buildAgentContext } from '../lib/agentExport';
 import { getNextAssetTag, getNextLocationCode } from '../lib/inventoryService';
+import { downloadObsidianVaultZip } from '../lib/obsidianExport';
 import type {
   AiProviderType,
   AppSettings,
@@ -121,6 +122,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const [snippetCopied, setSnippetCopied] = useState(false);
   const [loadingStarter, setLoadingStarter] = useState(false);
+  const [exportingObsidian, setExportingObsidian] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
@@ -978,6 +980,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           >
             <HardDrive className="w-4 h-4 text-slate-600" />
             Export CSV Sheet
+          </button>
+
+          <button
+            type="button"
+            disabled={exportingObsidian}
+            onClick={async () => {
+              setExportingObsidian(true);
+              try {
+                await downloadObsidianVaultZip(items, locations, {
+                  includeInstalled: true,
+                  includeStored: true,
+                  includeOtherStatuses: true,
+                  includeLocations: true,
+                  focusPrompt: '',
+                });
+              } finally {
+                setExportingObsidian(false);
+              }
+            }}
+            className="inline-flex items-center gap-2 min-h-[42px] px-4 rounded-xl border border-slate-200 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 disabled:opacity-60 transition-colors"
+          >
+            {exportingObsidian ? (
+              <Loader2 className="w-4 h-4 animate-spin text-slate-600" />
+            ) : (
+              <Download className="w-4 h-4 text-slate-600" />
+            )}
+            {exportingObsidian ? 'Packing Vault...' : 'Export Obsidian (.zip)'}
           </button>
 
           <label className="inline-flex items-center gap-2 min-h-[42px] px-4 rounded-xl border border-slate-200 bg-white text-slate-800 text-xs font-medium hover:bg-slate-50 cursor-pointer transition-colors">

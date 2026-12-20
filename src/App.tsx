@@ -6,6 +6,7 @@ import {
   Camera,
   CheckSquare,
   Cpu,
+  Download,
   HardDrive,
   ListPlus,
   MapPin,
@@ -35,6 +36,7 @@ import { QRScannerModal } from './components/QRScannerModal';
 import { QuickImportModal } from './components/QuickImportModal';
 import { SettingsView } from './components/SettingsView';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
+import { buildAgentContext } from './lib/agentExport';
 import {
   bulkRelocateHardwareItems,
   clearAllInventory,
@@ -585,6 +587,29 @@ export default function App() {
             >
               <ListPlus className="w-3.5 h-3.5 text-blue-600" />
               Quick Import
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const exported = buildAgentContext('csv', items, locations, {
+                  includeInstalled: true,
+                  includeStored: true,
+                  includeOtherStatuses: true,
+                  includeLocations: true,
+                  focusPrompt: '',
+                });
+                const blob = new Blob([exported.content], { type: exported.mimeType });
+                const url = URL.createObjectURL(blob);
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = exported.filename;
+                link.click();
+                URL.revokeObjectURL(url);
+              }}
+              className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 text-slate-500" />
+              Export CSV
             </button>
             <label className="inline-flex items-center gap-1.5 min-h-[38px] px-3 rounded-xl border border-slate-200 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer transition-colors whitespace-nowrap">
               <Upload className="w-3.5 h-3.5 text-slate-500" />

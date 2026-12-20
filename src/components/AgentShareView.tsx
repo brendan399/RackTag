@@ -10,7 +10,13 @@ import {
 } from 'lucide-react';
 import { buildAgentContext } from '../lib/agentExport';
 import type { AgentTarget } from '../lib/agentExport';
+import {
+  buildObsidianIndexPreview,
+  downloadObsidianVaultZip,
+} from '../lib/obsidianExport';
 import type { AiProviderType, HardwareItem, StorageLocation } from '../types/inventory';
+
+type ShareTarget = AgentTarget | 'obsidian';
 
 interface AgentShareViewProps {
   items: HardwareItem[];
@@ -31,29 +37,36 @@ export const AgentShareView: React.FC<AgentShareViewProps> = ({
   aiProvider = 'gemini',
   onOpenSettings,
 }) => {
-  const [target, setTarget] = useState<AgentTarget>('hermes');
+  const [target, setTarget] = useState<ShareTarget>('hermes');
   const [includeInstalled, setIncludeInstalled] = useState(true);
   const [includeStored, setIncludeStored] = useState(true);
   const [includeOtherStatuses, setIncludeOtherStatuses] = useState(false);
   const [includeLocations, setIncludeLocations] = useState(true);
   const [focusPrompt, setFocusPrompt] = useState(PRESET_PROMPTS[0]);
   const [copied, setCopied] = useState(false);
+  const [zipping, setZipping] = useState(false);
 
   const [advising, setAdvising] = useState(false);
   const [advice, setAdvice] = useState<string>('');
   const [adviceError, setAdviceError] = useState<string | null>(null);
 
-  const exported = useMemo(
-    () =>
-      buildAgentContext(target, items, locations, {
-        includeInstalled,
-        includeStored,
-        includeOtherStatuses,
-        includeLocations,
-        focusPrompt,
-      }),
-    [target, items, locations, includeInstalled, includeStored, includeOtherStatuses, includeLocations, focusPrompt]
+  const exportOptions = useMemo(
+    () => ({
+      includeInstalled,
+      includeStored,
+      includeOtherStatuses,
+      includeLocations,
+      focusPrompt,
+    }),
+    [includeInstalled, includeStored, includeOtherStatuses, includeLocations, focusPrompt]
   );
+
+  const exported = useMemo(() => {
+    if (target === 'obsidian') {
+      return buildObsidianIndexPreview(items, locations, exportOptions);
+    }
+    return buildAgentContext(target, items, locations, exportOptions);
+  }, [target, items, locations, exportOptions]);
 
   const handleCopy = async () => {
     try {
@@ -152,20 +165,21 @@ export const AgentShareView: React.FC<AgentShareViewProps> = ({
         </div>
 
         {/* Target Segmented Selector */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 p-1 bg-slate-100 rounded-xl">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 p-1 bg-slate-100 rounded-xl">
           {(
             [
-              ['hermes', 'Hermes Prompt'],
-              ['radako', 'Radako Manifest'],
-              ['json', 'Portable JSON'],
+              ['hermes', 'Hermes'],
+              ['radako', 'Radako'],
+              ['obsidian', 'Obsidian (.zip)'],
               ['csv', 'CSV Sheet'],
+              ['json', 'JSON Backup'],
             ] as const
           ).map(([val, label]) => (
             <button
               key={val}
               type="button"
               onClick={() => setTarget(val)}
-              className={`min-h-[40px] px-3 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+              className={`min-h-[40px] px-2.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                 target === val
                   ? 'bg-white text-slate-900 shadow-sm'
                   : 'text-slate-600 hover:text-slate-900'
@@ -244,14 +258,44 @@ export const AgentShareView: React.FC<AgentShareViewProps> = ({
 
         {/* Action Bar */}
         <div className="flex flex-wrap items-center gap-2.5">
-          <button
-            type="button"
-            onClick={() => void handleCopy()}
-            className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
-          >
-            {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
-            {copied ? 'Copied to Clipboard' : 'Copy for Hermes / Radako'}
-          </button>
+          {target === 'obsidian' ? (
+            <button
+              type="button"
+              disabled={zipping}
+              onClick={async () => {
+                setZipping(true);
+                try {
+                  await downloadObsidianVaultZip(items, locations, exportOptions);
+                } finally {
+                  setZipping(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 disabled:opacity-60 transition-colors"
+            >
+              {zipping ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
+              {zipping ? 'Packing Vault...' : 'Download Obsidian Vault (.zip)'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl bg-slate-900 text-white text-sm font-medium hover:bg-slate-800 transition-colors"
+            >
+              {copied ? <Check className="w-4 h-4 text-emerald-400" /> : <Copy className="w-4 h-4" />}
+              {copied ? 'Copied to Clipboard' : 'Copy to Clipboard'}
+            </button>
+          )}
+
+          {target === 'obsidian' && (
+            <button
+              type="button"
+              onClick={() => void handleCopy()}
+              className="inline-flex items-center gap-2 min-h-[44px] px-4 rounded-xl border border-slate-200 bg-white text-slate-800 text-sm font-medium hover:bg-slate-50 transition-colors"
+            >
+              {copied ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4 text-slate-600" />}
+              {copied ? 'Copied Index' : 'Copy _Index.md'}
+            </button>
+          )}
 
           <button
             type="button"
